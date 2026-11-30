@@ -5,11 +5,24 @@ from ..unionfind import UnionFind
 from .potentials import BACKGROUND_LABEL
 
 
-def fit_model(unary_potentials, pairwise_potentials, unary_weight=1.0, pairwise_weight=0.01, pair_top_k=50,
-              min_item_fields=0, dropped_penalty=1.0):
+def skipped_fields(pairs, label_a, label_b):
+    """
+    Number of line item fields that an edge from label_a to label_b skips: the labels k between them in canonical
+    order, i.e. with both (label_a, k) and (k, label_b) allowed. 0 for consecutive fields and for label_a == label_b.
+    pairs: allowed label pairs (the keys of pairwise_potentials), each in canonical order
+    """
+    if label_a == label_b:
+        return 0
+    line_labels = {label for pair in pairs for label in pair}
+    return sum((label_a, k) in pairs and (k, label_b) in pairs for k in line_labels if k not in (label_a, label_b))
+
+
+def fit_model(unary_potentials, pairwise_potentials, unary_weight=1.0, pairwise_weight=0.1, pair_top_k=50,
+              skip_penalty=1.0):
     """
     Label every box with exactly one label (a field label or BACKGROUND_LABEL), maximizing the weighted unary
-    potentials of the chosen labels plus the weighted pairwise potentials of the chosen edges.
+    potentials of the chosen labels plus the weighted pairwise potentials of the chosen edges, minus the cost of
+    the fields skipped by the chosen edges.
 
     Labels are of three kinds:
     - line item labels: the labels in pairwise_potentials. A box can only have one if it is connected by an edge.
@@ -17,20 +30,22 @@ def fit_model(unary_potentials, pairwise_potentials, unary_weight=1.0, pairwise_
     - other field labels: fields that are not part of line items. They have their own unary potential, need no edge
       and can be given to any number of boxes.
     - BACKGROUND_LABEL: OCR units that belong to no field (added with potential 0 if it is not in labels).
+
+    Line items are chains: every box has at most one outgoing and at most one incoming chosen edge, so a line item
+    a, b, c is linked a -> b -> c and only collects the pairwise reward of consecutive boxes (not of a -> c).
+    Edges go forward in canonical field order (the pairs of pairwise_potentials), and edges between two boxes of
+    the same field (several tokens of one field) only go forward in box order, so chains have no cycles.
     Line items are the connected components of the chosen edges, so any number of line items (and any number of
-    boxes per field, e.g. several tokens) can be found. There is no transitivity: two boxes of a line item
-    do not have to be connected by a direct edge, a path of edges is enough.
+    boxes per field) can be found.
+    A field can be skipped (a -> c when b is missing), at a cost of skip_penalty per skipped field (see
+    skipped_fields()), so a -> c is only chosen when no box fits as b in between. 0 makes skipping free.
 
     unary_potentials: (U, labels) from unary_potential()
     pairwise_potentials: {(label_a, label_b): P} from pairwise_potential(). Only these label pairs can be edges.
     The potentials are filtered first to keep the model small:
-    pair_top_k: every box can only be in its pair_top_k edges with the highest pairwise potential (edges between
-    boxes and labels, with a finite potential). An edge is possible if it is in the top pair_top_k of either of
-    its boxes.
-    min_item_fields: smallest number of distinct fields in a training line item, from min_line_item_fields().
-    dropped_penalty: cost of every field missing below min_item_fields. It is counted at every box of a line item:
-    a box with a line item label should be linked by chosen edges directly to boxes of min_item_fields - 1 other
-    fields (only direct edges count, not paths). 0 (or min_item_fields <= 1) turns the penalty off.
+    pair_top_k: every box can only be in its pair_top_k edges with the highest value (weighted pairwise potential
+    minus skip cost, edges between boxes and labels with a finite potential). An edge is possible if it is in the
+    top pair_top_k of either of its boxes.
     Returns: (label of every box, line items as lists of box indices, total value)
     """
     U, labels = unary_potentials
@@ -38,19 +53,23 @@ def fit_model(unary_potentials, pairwise_potentials, unary_weight=1.0, pairwise_
     index = {label: a for a, label in enumerate(labels)}
     line_labels = {index[label] for pair in pairwise_potentials for label in pair}
 
-    # filter the edges: (p, q, a, b, potential) means box p has label a and box q has label b.
-    # For each label pair keep the pair_top_k best edges of every row and of every column, then the pair_top_k best
-    # edges of every box over all label pairs
+    # filter the edges: (p, q, a, b, value) means box p has label a and box q has label b, value is the weighted
+    # pairwise potential minus the skip cost. For each label pair keep the pair_top_k best edges of every row and of
+    # every column, then the pair_top_k best edges of every box over all label pairs
     edges = []
     for (label_a, label_b), P in pairwise_potentials.items():
         a, b = index[label_a], index[label_b]
         scores = P.astype(float)
-        scores[np.arange(n)[:, None] == np.arange(n)[None, :]] = -np.inf  # no edge from a box to itself
+        if a == b:
+            scores[np.tril_indices(n)] = -np.inf  # tokens of one field only link forward, no edge to itself
+        else:
+            scores[np.arange(n), np.arange(n)] = -np.inf  # no edge from a box to itself
+        skip_cost = skip_penalty * skipped_fields(pairwise_potentials, label_a, label_b)
         keep = np.zeros(scores.shape, dtype=bool)
         np.put_along_axis(keep, np.argsort(-scores, axis=1)[:, :pair_top_k], True, axis=1)
         np.put_along_axis(keep, np.argsort(-scores, axis=0)[:pair_top_k, :], True, axis=0)
         for i, j in zip(*np.nonzero(keep & np.isfinite(scores))):
-            edges.append((int(i), int(j), a, b, scores[i, j]))
+            edges.append((int(i), int(j), a, b, pairwise_weight * scores[i, j] - skip_cost))
     seen = np.zeros(n, dtype=int)  # number of better edges seen at each box
     kept = []
     for edge in sorted(edges, key=lambda edge: -edge[4]):
@@ -79,29 +98,19 @@ def fit_model(unary_potentials, pairwise_potentials, unary_weight=1.0, pairwise_
     for key, vars in incident.items():
         model.add_bool_or(vars + [box_labels[key].Not()])
 
-    # dropped fields: has[(p, a)] holds a bool for each other field b that is linked to box p with label a by a chosen
-    # edge, dropped = max(0, min_item_fields - 1 - number of linked fields) when p has label a, otherwise 0
-    dropped = []
-    if min_item_fields > 1 and dropped_penalty:
-        neighbour_edges = {key: {} for key in incident}  # (p, a) -> {b: edges linking p to a box with label b}
-        for var, (p, q, a, b, _) in zip(edge_vars, edges):
-            if a != b:  # edges inside one field (several tokens) do not add a field
-                neighbour_edges[p, a].setdefault(b, []).append(var)
-                neighbour_edges[q, b].setdefault(a, []).append(var)
-        for (p, a), by_field in neighbour_edges.items():
-            linked = []
-            for b, vars in by_field.items():
-                has = model.new_bool_var(f"linked{p}_{labels[a]}_{labels[b]}")
-                model.add_bool_or(vars).only_enforce_if(has)
-                linked.append(has)
-            d = model.new_int_var(0, min_item_fields - 1, f"dropped{p}_{labels[a]}")
-            model.add(d >= (min_item_fields - 1) * box_labels[p, a] - sum(linked))
-            dropped.append(d)
+    # chains: at most one outgoing and at most one incoming edge per box
+    out_edges = [[] for _ in range(n)]
+    in_edges = [[] for _ in range(n)]
+    for var, (p, q, _, _, _) in zip(edge_vars, edges):
+        out_edges[p].append(var)
+        in_edges[q].append(var)
+    for vars in out_edges + in_edges:
+        if len(vars) > 1:
+            model.add_at_most_one(vars)
 
     accumulated_unary_potential = sum(float(unary_weight * U[p, a]) * var for (p, a), var in box_labels.items())
-    accumulated_pairwise_potential = sum(float(pairwise_weight * potential) * var
-                                         for var, (_, _, _, _, potential) in zip(edge_vars, edges))
-    model.maximize(accumulated_unary_potential + accumulated_pairwise_potential - dropped_penalty * sum(dropped))
+    accumulated_edge_value = sum(float(value) * var for var, (_, _, _, _, value) in zip(edge_vars, edges))
+    model.maximize(accumulated_unary_potential + accumulated_edge_value)
 
     solver = cp_model.CpSolver()
     solver.solve(model)

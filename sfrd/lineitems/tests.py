@@ -17,8 +17,7 @@ import warnings
 import numpy as np
 
 from sfrd.annotations_vrdu import find_line_item_documents, add_images
-from sfrd.lineitems import (unary_potential, pairwise_potential, allowed_pairs, min_line_item_fields,
-                             BACKGROUND_LABEL)
+from sfrd.lineitems import unary_potential, pairwise_potential, allowed_pairs, BACKGROUND_LABEL
 from sfrd.lineitems.optimization import fit_model
 
 
@@ -93,7 +92,7 @@ def evaluate(test_page, train_pages, unary=unary_potential, pairwise=pairwise_po
 
     # labeling: fit_model() on the potentials, scored like the unary labels. A true pair counts as correct if both of
     # its units got their true labels and are in the same fitted line item
-    fitted, fitted_items, _ = fit_model((U, labels), P, min_item_fields=min_line_item_fields(train_pages))
+    fitted, fitted_items, _ = fit_model((U, labels), P)
     fit_field_correct = sum(fitted[p] == true_labels[p] for p in fields)
     fit_background_correct = sum(fitted[p] == BACKGROUND_LABEL for p in background)
     fitted_item = {p: k for k, item in enumerate(fitted_items) for p in item}
@@ -209,6 +208,34 @@ def test_fit_model():
     result, line_items, _ = fit_model((U, labels), {("a", "b"): P})
     assert result == ["a", "b", "a", "b", "c", BACKGROUND_LABEL], result
     assert line_items == [[0, 1], [2, 3]], line_items
+
+    # chains: line item a, b, c is linked a -> b -> c, not a -> c, and a field can be skipped when it is missing.
+    # Boxes 0-2: a, b, c. Boxes 3-4: a, c of a line item without b. a -> c scores well for both items
+    labels = ["a", "b", "c", BACKGROUND_LABEL]
+    U = np.log([[0.88, 0.04, 0.04, 0.04],
+                [0.04, 0.88, 0.04, 0.04],
+                [0.04, 0.04, 0.88, 0.04],
+                [0.88, 0.04, 0.04, 0.04],
+                [0.04, 0.04, 0.88, 0.04]])
+    P = {pair: np.full((5, 5), -100.0) for pair in [("a", "b"), ("b", "c"), ("a", "c")]}
+    P["a", "b"][0, 1] = P["b", "c"][1, 2] = 50.0
+    P["a", "c"][0, 2] = P["a", "c"][3, 4] = 60.0
+    pairwise_weight, skip_penalty = 0.03, 1.0
+    result, line_items, value = fit_model((U, labels), P, pairwise_weight=pairwise_weight, skip_penalty=skip_penalty)
+    assert result == ["a", "b", "c", "a", "c"], result
+    assert line_items == [[0, 1, 2], [3, 4]], line_items
+    # objective: unary of all boxes, a -> b and b -> c for item 1 (a -> c is not rewarded), a -> c with one skip
+    expected = U.max(axis=1).sum() + pairwise_weight * (50 + 50 + 60) - skip_penalty
+    assert np.isclose(value, expected, atol=1e-3), (value, expected)
+
+    # several tokens of one field are chained forward: a1 -> a2 -> b
+    labels = ["a", "b", BACKGROUND_LABEL]
+    U = np.log([[0.9, 0.05, 0.05], [0.9, 0.05, 0.05], [0.05, 0.9, 0.05]])
+    P = {("a", "a"): np.full((3, 3), 10.0), ("a", "b"): np.full((3, 3), 10.0)}
+    result, line_items, value = fit_model((U, labels), P)
+    assert result == ["a", "a", "b"], result
+    assert line_items == [[0, 1, 2]], line_items
+    assert np.isclose(value, U.max(axis=1).sum() + 0.03 * 2 * 10, atol=1e-3), value  # two edges, no cycle
     print("fit_model ok")
 
 
