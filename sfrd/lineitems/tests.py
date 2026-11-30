@@ -209,23 +209,22 @@ def test_fit_model():
     assert result == ["a", "b", "a", "b", "c", BACKGROUND_LABEL], result
     assert line_items == [[0, 1], [2, 3]], line_items
 
-    # chains: line item a, b, c is linked a -> b -> c, not a -> c, and a field can be skipped when it is missing.
-    # Boxes 0-2: a, b, c. Boxes 3-4: a, c of a line item without b. a -> c scores well for both items
+    # chains: line item a, b, c is linked a -> b -> c, not a -> c, and a field can be missing at a cost.
+    # Boxes 0-2: a, b, c. Boxes 3-4: a, c (b missing inside, a -> c scores well for both items).
+    # Boxes 5-6: b, c (a missing at the start). Boxes 7-8: a, b (c missing at the end)
     labels = ["a", "b", "c", BACKGROUND_LABEL]
-    U = np.log([[0.88, 0.04, 0.04, 0.04],
-                [0.04, 0.88, 0.04, 0.04],
-                [0.04, 0.04, 0.88, 0.04],
-                [0.88, 0.04, 0.04, 0.04],
-                [0.04, 0.04, 0.88, 0.04]])
-    P = {pair: np.full((5, 5), -100.0) for pair in [("a", "b"), ("b", "c"), ("a", "c")]}
-    P["a", "b"][0, 1] = P["b", "c"][1, 2] = 50.0
+    rows = {"a": [0.88, 0.04, 0.04, 0.04], "b": [0.04, 0.88, 0.04, 0.04], "c": [0.04, 0.04, 0.88, 0.04]}
+    U = np.log([rows[label] for label in "abcacbcab"])
+    P = {pair: np.full((9, 9), -100.0) for pair in [("a", "b"), ("b", "c"), ("a", "c")]}
+    P["a", "b"][0, 1] = P["b", "c"][1, 2] = P["b", "c"][5, 6] = P["a", "b"][7, 8] = 50.0
     P["a", "c"][0, 2] = P["a", "c"][3, 4] = 60.0
     pairwise_weight, skip_penalty = 0.03, 1.0
     result, line_items, value = fit_model((U, labels), P, pairwise_weight=pairwise_weight, skip_penalty=skip_penalty)
-    assert result == ["a", "b", "c", "a", "c"], result
-    assert line_items == [[0, 1, 2], [3, 4]], line_items
-    # objective: unary of all boxes, a -> b and b -> c for item 1 (a -> c is not rewarded), a -> c with one skip
-    expected = U.max(axis=1).sum() + pairwise_weight * (50 + 50 + 60) - skip_penalty
+    assert result == list("abcacbcab"), result
+    assert line_items == [[0, 1, 2], [3, 4], [5, 6], [7, 8]], line_items
+    # objective: unary of all boxes, a -> b and b -> c for item 1 (a -> c is not rewarded), one missing field for
+    # each of the other three items
+    expected = U.max(axis=1).sum() + pairwise_weight * (50 + 50 + 60 + 50 + 50) - 3 * skip_penalty
     assert np.isclose(value, expected, atol=1e-3), (value, expected)
 
     # several tokens of one field are chained forward: a1 -> a2 -> b
@@ -257,7 +256,7 @@ def main():
     print(f"{len(documents)} documents with line items on at least two pages")
 
     test_minimal_sample(args.dataset_dir, documents, rng)
-    #test_fit_model()
+    test_fit_model()
 
     if args.benchmark:
         benchmark(args.dataset_dir, documents, rng, args.runs)

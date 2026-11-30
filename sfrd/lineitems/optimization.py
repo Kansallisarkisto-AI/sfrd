@@ -17,7 +17,17 @@ def skipped_fields(pairs, label_a, label_b):
     return sum((label_a, k) in pairs and (k, label_b) in pairs for k in line_labels if k not in (label_a, label_b))
 
 
-def fit_model(unary_potentials, pairwise_potentials, unary_weight=1.0, pairwise_weight=0.1, pair_top_k=50,
+def fields_before(pairs, label):
+    """Number of line item fields before label in canonical order (labels k with (k, label) allowed)"""
+    return sum(1 for k, b in pairs if b == label and k != label)
+
+
+def fields_after(pairs, label):
+    """Number of line item fields after label in canonical order (labels k with (label, k) allowed)"""
+    return sum(1 for a, k in pairs if a == label and k != label)
+
+
+def fit_model(unary_potentials, pairwise_potentials, unary_weight=1.0, pairwise_weight=0.03, pair_top_k=50,
               skip_penalty=1.0):
     """
     Label every box with exactly one label (a field label or BACKGROUND_LABEL), maximizing the weighted unary
@@ -37,8 +47,15 @@ def fit_model(unary_potentials, pairwise_potentials, unary_weight=1.0, pairwise_
     the same field (several tokens of one field) only go forward in box order, so chains have no cycles.
     Line items are the connected components of the chosen edges, so any number of line items (and any number of
     boxes per field) can be found.
-    A field can be skipped (a -> c when b is missing), at a cost of skip_penalty per skipped field (see
-    skipped_fields()), so a -> c is only chosen when no box fits as b in between. 0 makes skipping free.
+    A field can be missing from a line item, at a cost of skip_penalty per missing field (0 makes missing fields free):
+    - inside the chain: an edge a -> c skips the fields between a and c (see skipped_fields()), so a -> c is only
+      chosen when no box fits as b in between
+    - at the start: a box that starts a chain (no incoming edge) pays for the fields before its label
+      (see fields_before()), e.g. a chain b -> c misses a
+    - at the end: a box that ends a chain (no outgoing edge) pays for the fields after its label (see fields_after())
+    So a line item pays skip_penalty times the number of line item fields it does not have. Since every box has at
+    most one incoming and one outgoing edge, "starts a chain" is linear: box p has label a and no edge comes into
+    (p, a). All costs are constants per label or label pair, fixed before solving.
 
     unary_potentials: (U, labels) from unary_potential()
     pairwise_potentials: {(label_a, label_b): P} from pairwise_potential(). Only these label pairs can be edges.
@@ -108,9 +125,26 @@ def fit_model(unary_potentials, pairwise_potentials, unary_weight=1.0, pairwise_
         if len(vars) > 1:
             model.add_at_most_one(vars)
 
+    # missing fields at the start and end of line items. For box p with line item label a:
+    # starts = box_labels[p, a] - (edges into (p, a)), ends = box_labels[p, a] - (edges out of (p, a)), both 0 or 1
+    missing_ends = 0
+    if skip_penalty:
+        into = {key: [] for key in incident}
+        out_of = {key: [] for key in incident}
+        for var, (p, q, a, b, _) in zip(edge_vars, edges):
+            out_of[p, a].append(var)
+            into[q, b].append(var)
+        before = {a: fields_before(pairwise_potentials, labels[a]) for a in line_labels}
+        after = {a: fields_after(pairwise_potentials, labels[a]) for a in line_labels}
+        for (p, a), var in ((key, box_labels[key]) for key in incident):
+            if before[a]:
+                missing_ends += before[a] * (var - sum(into[p, a]))
+            if after[a]:
+                missing_ends += after[a] * (var - sum(out_of[p, a]))
+
     accumulated_unary_potential = sum(float(unary_weight * U[p, a]) * var for (p, a), var in box_labels.items())
     accumulated_edge_value = sum(float(value) * var for var, (_, _, _, _, value) in zip(edge_vars, edges))
-    model.maximize(accumulated_unary_potential + accumulated_edge_value)
+    model.maximize(accumulated_unary_potential + accumulated_edge_value - skip_penalty * missing_ends)
 
     solver = cp_model.CpSolver()
     solver.solve(model)
