@@ -106,9 +106,9 @@ def allowed_pairs(pooled_training_annotations):
                 pairs.add((item[i]["label"], item[j]["label"]))
     return pairs
 
-def crisscrossing_log_density(pooled_training_annotations, dx, dy, max_samples=1000, seed=0, bandwidth="scott"):
+def background_log_density(pooled_training_annotations, dx, dy, max_samples=10000, seed=0, bandwidth="scott"):
     """
-    Log density of offsets dx, dy between boxes of different line items
+    Log density of offsets dx, dy between boxes of different line items and between line items and background (non line item) OCR tokens
 
     The "background" model of the pairwise potential: how the offset between two boxes is distributed when they are
     NOT in the same line item. pairwise_potential() subtracts it from the in-line-item log density, so the potential
@@ -140,6 +140,12 @@ def crisscrossing_log_density(pooled_training_annotations, dx, dy, max_samples=1
                     for b in item_b:
                         if (a["label"], b["label"]) in allowed:
                             samples.append((b["x"] - a["x"], b["y"] - a["y"]))
+
+            for a in item_a:
+                for k, ocr_token in enumerate(ann["boxes"]):
+                    if ocr_token["label"] == BACKGROUND_LABEL:
+                        samples.append((ocr_token["x"] - a["x"], ocr_token["y"] - a["y"]))
+            
     samples = np.array(samples)
 
     if len(samples) > max_samples:
@@ -175,7 +181,7 @@ def pairwise_potential(test_annotation, pooled_training_annotations, min_std=0.0
     dx = np.subtract.outer(x, x).T  # dx[p, q] = x[q] - x[p]
     dy = np.subtract.outer(y, y).T  # dy[p, q] = y[q] - y[p]
 
-    log_bg = crisscrossing_log_density(pooled_training_annotations, dx, dy)
+    log_bg = background_log_density(pooled_training_annotations, dx, dy)
 
     potentials = {}
     for a, b in allowed_pairs(pooled_training_annotations):
