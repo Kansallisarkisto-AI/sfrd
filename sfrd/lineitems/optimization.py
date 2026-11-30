@@ -27,12 +27,12 @@ def fields_after(pairs, label):
     return sum(1 for a, k in pairs if a == label and k != label)
 
 
-def fit_model(unary_potentials, pairwise_potentials, unary_weight=1.0, pairwise_weight=0.03, pair_top_k=50,
-              skip_penalty=1.0):
+def fit_model(unary_potentials, pairwise_potentials, unary_weight=1.0, pairwise_weight=1.0, pair_top_k=50,
+              skip_penalty=1.0, line_cost=3.0):
     """
     Label every box with exactly one label (a field label or BACKGROUND_LABEL), maximizing the weighted unary
     potentials of the chosen labels plus the weighted pairwise potentials of the chosen edges, minus the cost of
-    the fields skipped by the chosen edges.
+    the fields skipped by the chosen edges, minus line_cost per line item.
 
     Labels are of three kinds:
     - line item labels: the labels in pairwise_potentials. A box can only have one if it is connected by an edge.
@@ -56,9 +56,15 @@ def fit_model(unary_potentials, pairwise_potentials, unary_weight=1.0, pairwise_
     So a line item pays skip_penalty times the number of line item fields it does not have. Since every box has at
     most one incoming and one outgoing edge, "starts a chain" is linear: box p has label a and no edge comes into
     (p, a). All costs are constants per label or label pair, fixed before solving.
+    Line items cost line_cost each: every box with a line item label pays line_cost and every chosen edge earns it
+    back, so a chain of k boxes (k - 1 edges) pays line_cost once. The pairwise potentials are -1/2 * squared
+    Mahalanobis distance (0 at the mean offset, see pairwise_potential()), so with pairwise_weight 1 an edge is worth
+    line_cost - maha^2 / 2: linking a box is only worth it when its offset is within sqrt(2 * line_cost) stds of the
+    learned one. Without line_cost no edge would ever add value, and edges would only be chosen to collect unary.
 
     unary_potentials: (U, labels) from unary_potential()
     pairwise_potentials: {(label_a, label_b): P} from pairwise_potential(). Only these label pairs can be edges.
+    line_cost: cost per line item (0 disables it, as before)
     The potentials are filtered first to keep the model small:
     pair_top_k: every box can only be in its pair_top_k edges with the highest value (weighted pairwise potential
     minus skip cost, edges between boxes and labels with a finite potential). An edge is possible if it is in the
@@ -71,8 +77,9 @@ def fit_model(unary_potentials, pairwise_potentials, unary_weight=1.0, pairwise_
     line_labels = {index[label] for pair in pairwise_potentials for label in pair}
 
     # filter the edges: (p, q, a, b, value) means box p has label a and box q has label b, value is the weighted
-    # pairwise potential minus the skip cost. For each label pair keep the pair_top_k best edges of every row and of
-    # every column, then the pair_top_k best edges of every box over all label pairs
+    # pairwise potential minus the skip cost plus line_cost (a constant, so it does not change which edges are kept).
+    # For each label pair keep the pair_top_k best edges of every row and of every column, then the pair_top_k best
+    # edges of every box over all label pairs
     edges = []
     for (label_a, label_b), P in pairwise_potentials.items():
         a, b = index[label_a], index[label_b]
@@ -86,7 +93,7 @@ def fit_model(unary_potentials, pairwise_potentials, unary_weight=1.0, pairwise_
         np.put_along_axis(keep, np.argsort(-scores, axis=1)[:, :pair_top_k], True, axis=1)
         np.put_along_axis(keep, np.argsort(-scores, axis=0)[:pair_top_k, :], True, axis=0)
         for i, j in zip(*np.nonzero(keep & np.isfinite(scores))):
-            edges.append((int(i), int(j), a, b, pairwise_weight * scores[i, j] - skip_cost))
+            edges.append((int(i), int(j), a, b, pairwise_weight * scores[i, j] - skip_cost + line_cost))
     seen = np.zeros(n, dtype=int)  # number of better edges seen at each box
     kept = []
     for edge in sorted(edges, key=lambda edge: -edge[4]):
@@ -142,12 +149,17 @@ def fit_model(unary_potentials, pairwise_potentials, unary_weight=1.0, pairwise_
             if after[a]:
                 missing_ends += after[a] * (var - sum(out_of[p, a]))
 
-    accumulated_unary_potential = sum(float(unary_weight * U[p, a]) * var for (p, a), var in box_labels.items())
+    # every box with a line item label pays line_cost (earned back by its incoming edge, if any)
+    accumulated_unary_potential = sum(float(unary_weight * U[p, a] - (line_cost if a in line_labels else 0.0)) * var
+                                      for (p, a), var in box_labels.items())
     accumulated_edge_value = sum(float(value) * var for var, (_, _, _, _, value) in zip(edge_vars, edges))
     model.maximize(accumulated_unary_potential + accumulated_edge_value - skip_penalty * missing_ends)
 
     solver = cp_model.CpSolver()
-    solver.solve(model)
+    status = solver.solve(model)
+
+    if status != cp_model.OPTIMAL:
+        print("Warning: solution not optimal")
 
     result = [next(labels[a] for a in range(len(labels)) if solver.value(box_labels[p, a])) for p in range(n)]
 
