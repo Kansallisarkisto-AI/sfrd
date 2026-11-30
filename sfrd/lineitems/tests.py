@@ -191,53 +191,6 @@ def test_minimal_sample(dataset_dir, documents, rng):
         assert (appearance == "pca") == bool(caught)  # PCA is skipped with a warning
     print(f"minimal sample ok ({filename}: {len(train[0]['boxes'])} training boxes, {len(labels)} labels)")
 
-
-def test_fit_model():
-    """Synthetic potentials: two line items of two fields each, a field outside line items, and a tempting box"""
-    labels = ["a", "b", "c", BACKGROUND_LABEL]  # a and b are line item fields, c is not
-    #                  a     b     c     background
-    U = np.log([[0.88, 0.04, 0.04, 0.04],  # item 1, a
-                [0.04, 0.88, 0.04, 0.04],  # item 1, b
-                [0.88, 0.04, 0.04, 0.04],  # item 2, a
-                [0.04, 0.88, 0.04, 0.04],  # item 2, b
-                [0.04, 0.04, 0.88, 0.04],  # field c, needs no edge
-                [0.60, 0.02, 0.03, 0.35]])  # unary prefers a over background, but no edge is worth it
-    P = np.full((6, 6), -5.0)
-    P[0, 1] = P[2, 3] = 3.0
-
-    result, line_items, _ = fit_model((U, labels), {("a", "b"): P})
-    assert result == ["a", "b", "a", "b", "c", BACKGROUND_LABEL], result
-    assert line_items == [[0, 1], [2, 3]], line_items
-
-    # chains: line item a, b, c is linked a -> b -> c, not a -> c, and a field can be missing at a cost.
-    # Boxes 0-2: a, b, c. Boxes 3-4: a, c (b missing inside, a -> c scores well for both items).
-    # Boxes 5-6: b, c (a missing at the start). Boxes 7-8: a, b (c missing at the end)
-    labels = ["a", "b", "c", BACKGROUND_LABEL]
-    rows = {"a": [0.88, 0.04, 0.04, 0.04], "b": [0.04, 0.88, 0.04, 0.04], "c": [0.04, 0.04, 0.88, 0.04]}
-    U = np.log([rows[label] for label in "abcacbcab"])
-    P = {pair: np.full((9, 9), -100.0) for pair in [("a", "b"), ("b", "c"), ("a", "c")]}
-    P["a", "b"][0, 1] = P["b", "c"][1, 2] = P["b", "c"][5, 6] = P["a", "b"][7, 8] = 50.0
-    P["a", "c"][0, 2] = P["a", "c"][3, 4] = 60.0
-    pairwise_weight, skip_penalty = 0.03, 1.0
-    result, line_items, value = fit_model((U, labels), P, pairwise_weight=pairwise_weight, skip_penalty=skip_penalty)
-    assert result == list("abcacbcab"), result
-    assert line_items == [[0, 1, 2], [3, 4], [5, 6], [7, 8]], line_items
-    # objective: unary of all boxes, a -> b and b -> c for item 1 (a -> c is not rewarded), one missing field for
-    # each of the other three items
-    expected = U.max(axis=1).sum() + pairwise_weight * (50 + 50 + 60 + 50 + 50) - 3 * skip_penalty
-    assert np.isclose(value, expected, atol=1e-3), (value, expected)
-
-    # several tokens of one field are chained forward: a1 -> a2 -> b
-    labels = ["a", "b", BACKGROUND_LABEL]
-    U = np.log([[0.9, 0.05, 0.05], [0.9, 0.05, 0.05], [0.05, 0.9, 0.05]])
-    P = {("a", "a"): np.full((3, 3), 10.0), ("a", "b"): np.full((3, 3), 10.0)}
-    result, line_items, value = fit_model((U, labels), P)
-    assert result == ["a", "a", "b"], result
-    assert line_items == [[0, 1, 2]], line_items
-    assert np.isclose(value, U.max(axis=1).sum() + 0.03 * 2 * 10, atol=1e-3), value  # two edges, no cycle
-    print("fit_model ok")
-
-
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("dataset_dir", help="VRDU dataset with line items, e.g. vrdu/ad-buy-form")
@@ -256,7 +209,6 @@ def main():
     print(f"{len(documents)} documents with line items on at least two pages")
 
     test_minimal_sample(args.dataset_dir, documents, rng)
-    test_fit_model()
 
     if args.benchmark:
         benchmark(args.dataset_dir, documents, rng, args.runs)

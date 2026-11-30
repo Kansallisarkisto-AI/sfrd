@@ -159,6 +159,7 @@ def background_log_density(pooled_training_annotations, dx, dy, max_samples=1000
         return np.full(np.shape(dx), -np.log(4.0))
 
     points = np.vstack([np.ravel(dx), np.ravel(dy)])
+    
     return kde.logpdf(points).reshape(np.shape(dx))
 
 
