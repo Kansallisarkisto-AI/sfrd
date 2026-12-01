@@ -73,8 +73,8 @@ def prune_dominated_edges(edges, U, line_labels, before, after, unary_weight, sk
     return [edge for edge, ok in zip(edges, (bound >= -margin).tolist()) if ok]
 
 
-def fit_model(unary_potentials, pairwise_potentials, unary_weight=1.0, pairwise_weight=0.5, pair_top_k=50,
-              skip_penalty=1.0, prune_margin=1.0, time_limit=None, return_edges=False):
+def fit_model(unary_potentials, pairwise_potentials, unary_weight=1.0, pairwise_weight=0.1, pair_top_k=50,
+              skip_penalty=5.0, prune_margin=1.0, time_limit=None, return_edges=False):
     """
     Label every box with exactly one label (a field label or BACKGROUND_LABEL), maximizing the weighted unary
     potentials of the chosen labels plus the weighted pairwise potentials of the chosen edges, minus the cost of
