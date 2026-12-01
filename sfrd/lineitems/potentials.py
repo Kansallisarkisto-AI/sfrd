@@ -106,75 +106,76 @@ def allowed_pairs(pooled_training_annotations):
                 pairs.add((item[i]["label"], item[j]["label"]))
     return pairs
 
-def background_log_density(pooled_training_annotations, dx, dy, max_samples=1000, seed=0, bandwidth="scott"):  # scott
+def background_offset_distributions(pooled_training_annotations, min_std=0.005, prior_weight=2, fallback_std=0.5):
     """
-    Log density of offsets dx, dy between boxes of different line items and between line items and background (non line item) OCR tokens
+    Null model of the pairwise potential: normal distribution of the offset b - a between a box with label_a and a
+    box with label_b that are in DIFFERENT line items of the same training page. pairwise_potential() subtracts its
+    log density from the in-line-item log density, so the potential is a log likelihood ratio,
+    log p(offset | same item) - log p(offset | different items), as in Fellegi-Sunter record linkage.
 
-    The "background" model of the pairwise potential: how the offset between two boxes is distributed when they are
-    NOT in the same line item. pairwise_potential() subtracts it from the in-line-item log density, so the potential
-    is a log likelihood ratio, log p(offset | same item) - log p(offset | different items), as in Fellegi-Sunter
-    record linkage (match vs. non-match).
+    Samples: for each training page, each ordered pair of different line items (item_i, item_j), and each box a in
+    item_i and box b in item_j with (a.label, b.label) allowed, the offset b - a. Both orders of the two items are
+    used, because line items have no canonical order relative to each other. Background OCR tokens are not used.
 
-    Samples are the offsets b - a for every box a and box b in different line items of the same training page,
-    in both directions. The density is a 2D Gaussian kernel density estimate (scipy.stats.gaussian_kde, bandwidth by
-    Scott's rule): a small bell curve on every sample, averaged. It follows the shape of the data, so if boxes of
-    different line items are rarely on the same text line, the density dips at dy = 0 (but stays positive).
-    Evaluation time is proportional to the number of samples, so the KDE is fitted on at most max_samples of them,
-    drawn at random without replacement (seed makes it reproducible).
-    If the samples are too few or too degenerate for a KDE (no training page has two or more line items, or all
-    samples lie on one line), the density is uniform over all possible offsets, [-1, 1] x [-1, 1], so the log
-    density is log(1/4).
+    Few pairs have many samples, so each pair's mean and variance are shrunk toward the shared null (the samples of
+    all pairs pooled) with prior_weight pseudo-samples, like pairwise_offset_distributions() does with prior_std:
+        mean  = (n * fitted_mean + w * shared_mean) / (n + w)
+        std^2 = (n * fitted_std^2 + w * shared_std^2) / (n + w)
+    A pair never seen across line items gets the shared null. If there are fewer than two samples in total (no
+    training page has two line items), the shared null is mean 0 and std fallback_std per axis.
+    std is at least min_std.
 
-    dx, dy: arrays of offsets (relative to page size), same shape
-    Returns: array of log densities, same shape as dx
+    Returns: {(label_a, label_b): (mean, std)} with mean and std arrays [dx, dy], for every allowed pair.
     """
-    allowed = allowed_pairs(pooled_training_annotations)
-    samples = []
+    offsets = {pair: [] for pair in allowed_pairs(pooled_training_annotations)}
     for ann in pooled_training_annotations:
         items = ann["line_items"]
         for i, item_a in enumerate(items):
             for j, item_b in enumerate(items):
                 if i == j:
-                    continue  # same line item, not background
+                    continue  # same line item, not the null
                 for a in item_a:
                     for b in item_b:
-                        if (a["label"], b["label"]) in allowed:
-                            samples.append((b["x"] - a["x"], b["y"] - a["y"]))
+                        pair = (a["label"], b["label"])
+                        if pair in offsets:
+                            offsets[pair].append((b["x"] - a["x"], b["y"] - a["y"]))
 
-            for a in item_a:
-                for k, ocr_token in enumerate(ann["boxes"]):
-                    if ocr_token["label"] == BACKGROUND_LABEL:
-                        samples.append((ocr_token["x"] - a["x"], ocr_token["y"] - a["y"]))
-            
-    samples = np.array(samples)
+    pooled = [d for ds in offsets.values() for d in ds]
+    if len(pooled) >= 2:
+        pooled = np.array(pooled)
+        shared_mean, shared_std = pooled.mean(axis=0), np.maximum(pooled.std(axis=0), min_std)
+    else:
+        shared_mean, shared_std = np.zeros(2), np.full(2, fallback_std)
 
-    if len(samples) > max_samples:
-        rng = np.random.default_rng(seed)
-        samples = samples[rng.choice(len(samples), size=max_samples, replace=False)]
-
-    try:
-        kde = gaussian_kde(samples.T, bw_method=bandwidth)  # shape (2, n_samples)
-    except (ValueError, np.linalg.LinAlgError):
-        # no samples, fewer samples than dimensions, or singular covariance
-        return np.full(np.shape(dx), -np.log(4.0))
-
-    points = np.vstack([np.ravel(dx), np.ravel(dy)])
-    
-    return kde.logpdf(points).reshape(np.shape(dx))
+    distributions = {}
+    for pair, d in offsets.items():
+        n = len(d)
+        if n == 0:
+            mean, var = shared_mean, shared_std ** 2
+        else:
+            d = np.array(d)
+            mean = (n * d.mean(axis=0) + prior_weight * shared_mean) / (n + prior_weight)
+            var = (n * d.var(axis=0) + prior_weight * shared_std ** 2) / (n + prior_weight)
+        distributions[pair] = (mean, np.maximum(np.sqrt(var), min_std))
+    return distributions
 
 
 def pairwise_potential(test_annotation, pooled_training_annotations, min_std=0.005,
-                       prior_std=PRIOR_OFFSET_STD, prior_weight=2):
+                       prior_std=PRIOR_OFFSET_STD, prior_weight=0, null_prior_weight=2):
     """
     Pairwise potentials between allowed pairs in test_annotation, based on line items in pooled training annotations.
-    Calculated with pairwise_offset_distributions()
 
-    Returns: {(label_a, label_b): P} for each allowed pair, where P[p, q] is the log density of the offset from box p
-    (with label_a) to box q (with label_b) in the same line item, shape (n_boxes, n_boxes) and -inf on the diagonal.
-    Pairs that are not in the dict (including all pairs with BACKGROUND_LABEL) are not allowed (potential -inf).
+    P[p, q] is the log likelihood ratio of the offset d = (dx, dy) from box p (with label_a) to box q (with label_b):
+        P = log p(d | same line item) - log p(d | different line items)
+    with both densities diagonal Gaussians: same-item distributions from pairwise_offset_distributions(), null
+    distributions (boxes with the same labels in different line items) from background_offset_distributions().
+    P > 0 means the offset is evidence for p and q being in the same line item, P < 0 evidence against.
+
+    Returns: {(label_a, label_b): P} for each allowed pair, P of shape (n_boxes, n_boxes).
     """
-    distributions = pairwise_offset_distributions(pooled_line_items(pooled_training_annotations),
-                                                  min_std, prior_std, prior_weight)
+    same = pairwise_offset_distributions(pooled_line_items(pooled_training_annotations),
+                                         min_std, prior_std, prior_weight)
+    null = background_offset_distributions(pooled_training_annotations, min_std, null_prior_weight)
 
     boxes = test_annotation["boxes"]
     x = np.array([box["x"] for box in boxes], dtype=float)
@@ -182,15 +183,16 @@ def pairwise_potential(test_annotation, pooled_training_annotations, min_std=0.0
     dx = np.subtract.outer(x, x).T  # dx[p, q] = x[q] - x[p]
     dy = np.subtract.outer(y, y).T  # dy[p, q] = y[q] - y[p]
 
-    log_bg = background_log_density(pooled_training_annotations, dx, dy)
-
     potentials = {}
     for a, b in allowed_pairs(pooled_training_annotations):
-        mean, std = distributions[(a, b)]
+        mean, std = same[(a, b)]
+        null_mean, null_std = null[(a, b)]
 
-        P = (norm.logpdf(dx, loc=mean[0], scale=std[0]) +
-             norm.logpdf(dy, loc=mean[1], scale=std[1]) - log_bg).astype(np.float32)
+        log_same = norm.logpdf(dx, mean[0], std[0]) + norm.logpdf(dy, mean[1], std[1])
+        log_null = norm.logpdf(dx, null_mean[0], null_std[0]) + norm.logpdf(dy, null_mean[1], null_std[1])
 
+        P = (log_same - log_null).astype(np.float32)
+        #np.fill_diagonal(P, -np.inf)  # no edge from a box to itself
         potentials[(a, b)] = P
     return potentials
 
