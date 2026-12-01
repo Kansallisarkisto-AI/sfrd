@@ -27,8 +27,54 @@ def fields_after(pairs, label):
     return sum(1 for a, k in pairs if a == label and k != label)
 
 
+def top_k_edges_per_box(p, q, a, b, value, n, pair_top_k):
+    """
+    Edges (p, q, a, b, value) in order of decreasing value (stable, ties keep their input order), keeping an edge
+    only if it is among the pair_top_k best edges of box p or of box q (counting all edges at a box, kept or not).
+    Vectorized version of: for edges sorted by -value, keep if seen[p] < k or seen[q] < k; seen[p] += 1; seen[q] += 1
+    (p != q for every edge, so every edge is counted once at each of its boxes).
+    Returns a list of (p, q, a, b, value) tuples with Python ints and floats.
+    """
+    order = np.argsort(-value, kind="stable")
+    p, q, a, b, value = p[order], q[order], a[order], b[order], value[order]
+    m = len(order)
+    # rank of each edge among the edges at one of its boxes = number of better edges seen at that box
+    boxes = np.concatenate([p, q]).astype(np.int64)
+    position = np.concatenate([np.arange(m), np.arange(m)])
+    by_box = np.lexsort((position, boxes))
+    group_start = np.searchsorted(boxes[by_box], np.arange(n))
+    rank = np.empty(2 * m, dtype=np.int64)
+    rank[by_box] = np.arange(2 * m) - group_start[boxes[by_box]]
+    keep = (rank[:m] < pair_top_k) | (rank[m:] < pair_top_k)
+    return list(zip(p[keep].astype(int).tolist(), q[keep].astype(int).tolist(), a[keep].astype(int).tolist(),
+                    b[keep].astype(int).tolist(), value[keep].tolist()))
+
+
+def prune_dominated_edges(edges, U, line_labels, before, after, unary_weight, skip_penalty, margin):
+    """
+    Drop edges that are in no optimal solution of fit_model(), so the optimum is unchanged.
+
+    Take a solution with edge (p, q, a, b, value) and remove the edge. The objective loses value, and p becomes a
+    chain end (cost skip_penalty * after[a]) and q a chain start (cost skip_penalty * before[b]). If p (or q) has no
+    edge left it must leave its line item label, and its best label outside line items costs at most
+    gain_p = max(0, unary_weight * (U[p, a] - max of U[p] over non line item labels)) (its start and end costs
+    disappear, which only helps). So if value + skip_penalty * (after[a] + before[b]) + gain_p + gain_q < -margin,
+    removing the edge gives a strictly better solution and the edge can be dropped.
+    Without labels outside line items a box cannot leave its label, and nothing is pruned.
+    """
+    other = [c for c in range(U.shape[1]) if c not in line_labels]
+    if not other or not edges:
+        return edges
+    best_other = U[:, other].max(axis=1)
+    gain = np.maximum(0.0, unary_weight * (U - best_other[:, None]))  # gain[p, a]
+    p, q, a, b, value = (np.array(column) for column in zip(*edges))
+    end_cost = skip_penalty * np.array([after.get(x, 0) + before.get(y, 0) for x, y in zip(a.tolist(), b.tolist())])
+    bound = value + end_cost + gain[p, a] + gain[q, b]
+    return [edge for edge, ok in zip(edges, (bound >= -margin).tolist()) if ok]
+
+
 def fit_model(unary_potentials, pairwise_potentials, unary_weight=1.0, pairwise_weight=0.5, pair_top_k=50,
-              skip_penalty=1.0):
+              skip_penalty=1.0, prune_margin=1.0, time_limit=None):
     """
     Label every box with exactly one label (a field label or BACKGROUND_LABEL), maximizing the weighted unary
     potentials of the chosen labels plus the weighted pairwise potentials of the chosen edges, minus the cost of
@@ -63,6 +109,11 @@ def fit_model(unary_potentials, pairwise_potentials, unary_weight=1.0, pairwise_
     pair_top_k: every box can only be in its pair_top_k edges with the highest value (weighted pairwise potential
     minus skip cost, edges between boxes and labels with a finite potential). An edge is possible if it is in the
     top pair_top_k of either of its boxes.
+    Then edges that cannot be in any optimal labeling are dropped (see prune_dominated_edges()), with prune_margin
+    as a safety margin for the solver's float to integer scaling of the objective. This does not change the optimum,
+    only makes the model smaller.
+    time_limit: optional solver time limit in seconds (None = solve to optimality). With a limit the best labeling
+    found so far is returned, which may not be optimal.
     Returns: (label of every box, line items as lists of box indices, total value)
     """
     U, labels = unary_potentials
@@ -73,7 +124,7 @@ def fit_model(unary_potentials, pairwise_potentials, unary_weight=1.0, pairwise_
     # filter the edges: (p, q, a, b, value) means box p has label a and box q has label b, value is the weighted
     # pairwise potential minus the skip cost. For each label pair keep the pair_top_k best edges of every row and of
     # every column, then the pair_top_k best edges of every box over all label pairs
-    edges = []
+    edge_p, edge_q, edge_a, edge_b, edge_value = [], [], [], [], []
     for (label_a, label_b), P in pairwise_potentials.items():
         a, b = index[label_a], index[label_b]
         scores = P.astype(float)
@@ -85,17 +136,20 @@ def fit_model(unary_potentials, pairwise_potentials, unary_weight=1.0, pairwise_
         keep = np.zeros(scores.shape, dtype=bool)
         np.put_along_axis(keep, np.argsort(-scores, axis=1)[:, :pair_top_k], True, axis=1)
         np.put_along_axis(keep, np.argsort(-scores, axis=0)[:pair_top_k, :], True, axis=0)
-        for i, j in zip(*np.nonzero(keep & np.isfinite(scores))):
-            edges.append((int(i), int(j), a, b, pairwise_weight * scores[i, j] - skip_cost))
-    seen = np.zeros(n, dtype=int)  # number of better edges seen at each box
-    kept = []
-    for edge in sorted(edges, key=lambda edge: -edge[4]):
-        p, q = edge[:2]
-        if seen[p] < pair_top_k or seen[q] < pair_top_k:
-            kept.append(edge)
-        seen[p] += 1
-        seen[q] += 1
-    edges = kept
+        i, j = np.nonzero(keep & np.isfinite(scores))
+        edge_p.append(i)
+        edge_q.append(j)
+        edge_a.append(np.full(len(i), a))
+        edge_b.append(np.full(len(i), b))
+        edge_value.append(pairwise_weight * scores[i, j] - skip_cost)
+    edges = top_k_edges_per_box(*(np.concatenate(e) if e else np.zeros(0) for e in
+                                  (edge_p, edge_q, edge_a, edge_b, edge_value)), n, pair_top_k)
+    if skip_penalty:
+        before = {a: fields_before(pairwise_potentials, labels[a]) for a in line_labels}
+        after = {a: fields_after(pairwise_potentials, labels[a]) for a in line_labels}
+    else:
+        before = after = {a: 0 for a in line_labels}
+    edges = prune_dominated_edges(edges, U, line_labels, before, after, unary_weight, skip_penalty, prune_margin)
 
     model = cp_model.CpModel()
 
@@ -126,35 +180,40 @@ def fit_model(unary_potentials, pairwise_potentials, unary_weight=1.0, pairwise_
             model.add_at_most_one(vars)
 
     # missing fields at the start and end of line items. For box p with line item label a:
-    # starts = box_labels[p, a] - (edges into (p, a)), ends = box_labels[p, a] - (edges out of (p, a)), both 0 or 1
-    missing_ends = 0
+    # starts = box_labels[p, a] - (edges into (p, a)), ends = box_labels[p, a] - (edges out of (p, a)), both 0 or 1.
+    # The objective is built as one weighted sum (much faster than chaining + on expressions):
+    # unary_weight * U of the labels + edge values - skip_penalty * (before * starts + after * ends)
+    obj_vars = list(box_labels.values())
+    obj_coeffs = [float(unary_weight * U[p, a]) for p, a in box_labels]
+    obj_vars += edge_vars
+    obj_coeffs += [float(value) for _, _, _, _, value in edges]
     if skip_penalty:
-        into = {key: [] for key in incident}
-        out_of = {key: [] for key in incident}
+        for (p, a) in incident:
+            cost = skip_penalty * (before[a] + after[a])
+            if cost:
+                obj_vars.append(box_labels[p, a])
+                obj_coeffs.append(-float(cost))
         for var, (p, q, a, b, _) in zip(edge_vars, edges):
-            out_of[p, a].append(var)
-            into[q, b].append(var)
-        before = {a: fields_before(pairwise_potentials, labels[a]) for a in line_labels}
-        after = {a: fields_after(pairwise_potentials, labels[a]) for a in line_labels}
-        for (p, a), var in ((key, box_labels[key]) for key in incident):
-            if before[a]:
-                missing_ends += before[a] * (var - sum(into[p, a]))
-            if after[a]:
-                missing_ends += after[a] * (var - sum(out_of[p, a]))
-
-    accumulated_unary_potential = sum(float(unary_weight * U[p, a]) * var for (p, a), var in box_labels.items())
-    accumulated_edge_value = sum(float(value) * var for var, (_, _, _, _, value) in zip(edge_vars, edges))
-    model.maximize(accumulated_unary_potential + accumulated_edge_value - skip_penalty * missing_ends)
+            cost = skip_penalty * (after[a] + before[b])  # the edge ends no chain at (p, a), starts none at (q, b)
+            if cost:
+                obj_vars.append(var)
+                obj_coeffs.append(float(cost))
+    model.maximize(cp_model.LinearExpr.weighted_sum(obj_vars, obj_coeffs))
 
     solver = cp_model.CpSolver()
-    solver.solve(model)
+    if time_limit is not None:
+        solver.parameters.max_time_in_seconds = float(time_limit)
+    status = solver.solve(model)
+    if status not in (cp_model.OPTIMAL, cp_model.FEASIBLE):
+        raise RuntimeError(f"fit_model: no labeling found (solver status {solver.status_name(status)})")
 
-    result = [next(labels[a] for a in range(len(labels)) if solver.value(box_labels[p, a])) for p in range(n)]
+    result = [next(labels[a] for a in range(len(labels)) if solver.boolean_value(box_labels[p, a]))
+              for p in range(n)]
 
     # line items: connected components of the chosen edges
     uf = UnionFind()
     for var, (p, q, _, _, _) in zip(edge_vars, edges):
-        if solver.value(var):
+        if solver.boolean_value(var):
             uf.union(p, q)
     components = {}
     for p in uf.p:

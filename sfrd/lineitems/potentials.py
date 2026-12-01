@@ -106,7 +106,8 @@ def allowed_pairs(pooled_training_annotations):
                 pairs.add((item[i]["label"], item[j]["label"]))
     return pairs
 
-def background_offset_distributions(pooled_training_annotations, min_std=0.005, prior_weight=2, fallback_std=0.5):
+def background_offset_distributions(pooled_training_annotations, min_std=0.005, prior_weight=2, fallback_std=0.5,
+                                    pairs=None):
     """
     Null model of the pairwise potential: normal distribution of the offset b - a between a box with label_a and a
     box with label_b that are in DIFFERENT line items of the same training page. pairwise_potential() subtracts its
@@ -125,24 +126,44 @@ def background_offset_distributions(pooled_training_annotations, min_std=0.005, 
     training page has two line items), the shared null is mean 0 and std fallback_std per axis.
     std is at least min_std.
 
+    pairs: allowed_pairs(pooled_training_annotations), if already computed
+
     Returns: {(label_a, label_b): (mean, std)} with mean and std arrays [dx, dy], for every allowed pair.
     """
-    offsets = {pair: [] for pair in allowed_pairs(pooled_training_annotations)}
+    pairs = allowed_pairs(pooled_training_annotations) if pairs is None else pairs
+    offsets = {pair: [] for pair in pairs}
+    # vectorized per page, in the order of the loops for i, item_a / for j, item_b / for a in item_a / for b in item_b
+    # (the order of the samples of a pair is kept, so the fitted means and variances are exactly the same)
+    line_labels = sorted({label for pair in pairs for label in pair})
+    label_index = {label: k for k, label in enumerate(line_labels)}
+    pair_index = np.full((len(line_labels), len(line_labels)), -1)
+    pair_list = list(offsets)
+    for k, (a, b) in enumerate(pair_list):
+        pair_index[label_index[a], label_index[b]] = k
+    page_samples = []  # (pair index, dx, dy) arrays of each page
     for ann in pooled_training_annotations:
-        items = ann["line_items"]
-        for i, item_a in enumerate(items):
-            for j, item_b in enumerate(items):
-                if i == j:
-                    continue  # same line item, not the null
-                for a in item_a:
-                    for b in item_b:
-                        pair = (a["label"], b["label"])
-                        if pair in offsets:
-                            offsets[pair].append((b["x"] - a["x"], b["y"] - a["y"]))
+        boxes = [(box, i) for i, item in enumerate(ann["line_items"]) for box in item]
+        boxes = [(box, i) for box, i in boxes if box["label"] in label_index]  # labels in no allowed pair never match
+        if len(boxes) < 2:
+            continue
+        label = np.array([label_index[box["label"]] for box, _ in boxes])
+        item = np.array([i for _, i in boxes])
+        x = np.array([box["x"] for box, _ in boxes], dtype=float)
+        y = np.array([box["y"] for box, _ in boxes], dtype=float)
+        a, b = np.nonzero((item[:, None] != item[None, :]) & (pair_index[label[:, None], label[None, :]] >= 0))
+        order = np.lexsort((b, a, item[b], item[a]))  # item of a, item of b, a, b (boxes are in item order)
+        a, b = a[order], b[order]
+        page_samples.append((pair_index[label[a], label[b]], x[b] - x[a], y[b] - y[a]))
+    if page_samples:
+        pair_ids, dxs, dys = (np.concatenate(column) for column in zip(*page_samples))
+        by_pair = np.argsort(pair_ids, kind="stable")  # pages in order, samples in order inside each pair
+        pair_ids, d = pair_ids[by_pair], np.stack([dxs[by_pair], dys[by_pair]], axis=1)
+        bounds = np.searchsorted(pair_ids, np.arange(len(pair_list) + 1))
+        for k, pair in enumerate(pair_list):
+            offsets[pair] = d[bounds[k]:bounds[k + 1]]
 
-    pooled = [d for ds in offsets.values() for d in ds]
+    pooled = np.concatenate([np.reshape(ds, (-1, 2)) for ds in offsets.values()]) if offsets else np.zeros((0, 2))
     if len(pooled) >= 2:
-        pooled = np.array(pooled)
         shared_mean, shared_std = pooled.mean(axis=0), np.maximum(pooled.std(axis=0), min_std)
     else:
         shared_mean, shared_std = np.zeros(2), np.full(2, fallback_std)
@@ -153,15 +174,23 @@ def background_offset_distributions(pooled_training_annotations, min_std=0.005, 
         if n == 0:
             mean, var = shared_mean, shared_std ** 2
         else:
-            d = np.array(d)
             mean = (n * d.mean(axis=0) + prior_weight * shared_mean) / (n + prior_weight)
             var = (n * d.var(axis=0) + prior_weight * shared_std ** 2) / (n + prior_weight)
         distributions[pair] = (mean, np.maximum(np.sqrt(var), min_std))
     return distributions
 
 
+def _norm_logpdf(x, mean, std):
+    """norm.logpdf(x, mean, std) without scipy's per call overhead, same operations in the same order"""
+    z = (x - mean) / std
+    return (-z ** 2 / 2.0 - _NORM_PDF_LOGC) - np.log(std)
+
+
+_NORM_PDF_LOGC = np.log(np.sqrt(2 * np.pi))
+
+
 def pairwise_potential(test_annotation, pooled_training_annotations, min_std=0.005,
-                       prior_std=PRIOR_OFFSET_STD, prior_weight=0, null_prior_weight=2):
+                       prior_std=PRIOR_OFFSET_STD, prior_weight=0, null_prior_weight=2, null_std_at_least_same=False):
     """
     Pairwise potentials between allowed pairs in test_annotation, based on line items in pooled training annotations.
 
@@ -171,11 +200,17 @@ def pairwise_potential(test_annotation, pooled_training_annotations, min_std=0.0
     distributions (boxes with the same labels in different line items) from background_offset_distributions().
     P > 0 means the offset is evidence for p and q being in the same line item, P < 0 evidence against.
 
+    null_std_at_least_same: if True, the null std of each axis is at least the same-item std of that axis. Where the
+    null is narrower than the same-item distribution (e.g. x offsets, which are column jitter both inside and across
+    line items) the log ratio is a convex quadratic and grows without bound far from the mean, so distant boxes get
+    large positive potentials. With the floor P is bounded above by sum of log(null std / same std) over the axes.
+
     Returns: {(label_a, label_b): P} for each allowed pair, P of shape (n_boxes, n_boxes).
     """
+    pairs = allowed_pairs(pooled_training_annotations)
     same = pairwise_offset_distributions(pooled_line_items(pooled_training_annotations),
                                          min_std, prior_std, prior_weight)
-    null = background_offset_distributions(pooled_training_annotations, min_std, null_prior_weight)
+    null = background_offset_distributions(pooled_training_annotations, min_std, null_prior_weight, pairs=pairs)
 
     boxes = test_annotation["boxes"]
     x = np.array([box["x"] for box in boxes], dtype=float)
@@ -184,12 +219,14 @@ def pairwise_potential(test_annotation, pooled_training_annotations, min_std=0.0
     dy = np.subtract.outer(y, y).T  # dy[p, q] = y[q] - y[p]
 
     potentials = {}
-    for a, b in allowed_pairs(pooled_training_annotations):
+    for a, b in pairs:
         mean, std = same[(a, b)]
         null_mean, null_std = null[(a, b)]
+        if null_std_at_least_same:
+            null_std = np.maximum(null_std, std)
 
-        log_same = norm.logpdf(dx, mean[0], std[0]) + norm.logpdf(dy, mean[1], std[1])
-        log_null = norm.logpdf(dx, null_mean[0], null_std[0]) + norm.logpdf(dy, null_mean[1], null_std[1])
+        log_same = _norm_logpdf(dx, mean[0], std[0]) + _norm_logpdf(dy, mean[1], std[1])
+        log_null = _norm_logpdf(dx, null_mean[0], null_std[0]) + _norm_logpdf(dy, null_mean[1], null_std[1])
 
         P = (log_same - log_null).astype(np.float32)
         #np.fill_diagonal(P, -np.inf)  # no edge from a box to itself
