@@ -88,6 +88,7 @@ def pairwise_offset_distributions(pooled_line_items, min_std=0.005, prior_std=PR
         n = len(d)
         std = np.sqrt((n * np.array([std_x, std_y]) ** 2 + prior_weight * np.array(prior_std) ** 2) / (n + prior_weight))
         distributions[pair] = (np.array([mean_x, mean_y]), np.maximum(std, min_std))
+    
     return distributions
 
 
