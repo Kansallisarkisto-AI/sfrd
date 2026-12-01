@@ -1,26 +1,48 @@
 from .potentials import (
     pairwise_offset_distributions,
+    background_offset_distributions,
     allowed_pairs,
     pairwise_potential,
     unary_potential,
     label_list,
     pooled_line_items,
     min_line_item_fields,
+    box_crop,
+    hog_features,
+    class_balance_weights,
     DEFAULT_KNN_WEIGHTS,
     BACKGROUND_LABEL,
     PRIOR_OFFSET_STD,
+)
+from .optimization import (
+    fit_model,
+    skipped_fields,
+    fields_before,
+    fields_after,
+    top_k_edges_per_box,
+    prune_dominated_edges,
 )
 
 
 __all__ = [
     "pairwise_offset_distributions",
+    "background_offset_distributions",
     "allowed_pairs",
     "pairwise_potential",
     "unary_potential",
     "label_list",
     "pooled_line_items",
     "min_line_item_fields",
+    "box_crop",
+    "hog_features",
+    "class_balance_weights",
     "DEFAULT_KNN_WEIGHTS",
     "BACKGROUND_LABEL",
     "PRIOR_OFFSET_STD",
+    "fit_model",
+    "skipped_fields",
+    "fields_before",
+    "fields_after",
+    "top_k_edges_per_box",
+    "prune_dominated_edges",
 ]

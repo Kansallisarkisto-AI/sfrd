@@ -74,7 +74,7 @@ def prune_dominated_edges(edges, U, line_labels, before, after, unary_weight, sk
 
 
 def fit_model(unary_potentials, pairwise_potentials, unary_weight=1.0, pairwise_weight=0.5, pair_top_k=50,
-              skip_penalty=1.0, prune_margin=1.0, time_limit=None):
+              skip_penalty=1.0, prune_margin=1.0, time_limit=None, return_edges=False):
     """
     Label every box with exactly one label (a field label or BACKGROUND_LABEL), maximizing the weighted unary
     potentials of the chosen labels plus the weighted pairwise potentials of the chosen edges, minus the cost of
@@ -114,7 +114,10 @@ def fit_model(unary_potentials, pairwise_potentials, unary_weight=1.0, pairwise_
     only makes the model smaller.
     time_limit: optional solver time limit in seconds (None = solve to optimality). With a limit the best labeling
     found so far is returned, which may not be optimal.
-    Returns: (label of every box, line items as lists of box indices, total value)
+    return_edges: also return the chosen edges and the solver status (e.g. for visualizing the chains)
+    Returns: (label of every box, line items as lists of box indices, total value), and with return_edges also
+    the chosen edges as a list of (p, q, label_a, label_b) in chain direction (box p comes before box q) and the
+    solver status name ("OPTIMAL" or "FEASIBLE")
     """
     U, labels = unary_potentials
     n = len(U)
@@ -220,4 +223,8 @@ def fit_model(unary_potentials, pairwise_potentials, unary_weight=1.0, pairwise_
         components.setdefault(uf.find(p), []).append(p)
     line_items = sorted(sorted(component) for component in components.values())
 
+    if return_edges:
+        chosen = [(p, q, labels[a], labels[b]) for var, (p, q, a, b, _) in zip(edge_vars, edges)
+                  if solver.boolean_value(var)]
+        return result, line_items, solver.objective_value, chosen, solver.status_name(status)
     return result, line_items, solver.objective_value

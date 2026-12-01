@@ -4,6 +4,16 @@ All _major_ changes to this project will be documented in this file.
 
 The project previously used date-based versioning, but is using version numbers since v0.2.0
 
+## Unreleased
+
+### Added
+- `sfrd.lineitems` exports `fit_model`, `background_offset_distributions`, `box_crop`, `hog_features`, `class_balance_weights` and the `fit_model` helpers (`skipped_fields`, `fields_before`, `fields_after`, `top_k_edges_per_box`, `prune_dominated_edges`).
+- `fit_model(..., return_edges=True)` also returns the chosen chain edges and the solver status.
+- `sfrd.annotations_vrdu.line_item_fields_from_meta()` and `record_to_pages(..., keep_pages_without_line_items=True)`.
+
+### Changed
+- The top-level `sfrd` names are imported lazily, so `import sfrd.lineitems` no longer loads the alignment stack (torch, numba, SimpleITK, ...). `from sfrd import align_pages` etc. work as before.
+
 ## v0.2.0
 
 ### Added

@@ -31,12 +31,17 @@ def load_vrdu_records(dataset_dir):
             yield json.loads(line)
 
 
+def line_item_fields_from_meta(meta):
+    """Canonical order of line item fields, from an already loaded meta.json dict"""
+    patterns = meta.get("entity_appearance_pattern", {})
+    return [name for name, pattern in patterns.items() if pattern == "line_item"]
+
+
 def line_item_fields(dataset_dir):
     """Canonical order of line item fields, taken from meta.json"""
     with open(Path(dataset_dir) / "main" / "meta.json", encoding="utf-8") as f:
         meta = json.load(f)
-    patterns = meta.get("entity_appearance_pattern", {})
-    return [name for name, pattern in patterns.items() if pattern == "line_item"]
+    return line_item_fields_from_meta(meta)
 
 
 def ocr_boxes(ocr_page, unit="tokens"):
@@ -51,10 +56,11 @@ def ocr_boxes(ocr_page, unit="tokens"):
     return boxes
 
 
-def record_to_pages(record, field_order, unit="tokens"):
+def record_to_pages(record, field_order, unit="tokens", keep_pages_without_line_items=False):
     """
     Label the OCR units of one VRDU record with its line item annotations, without images.
-    Returns {page_idx: {"filename", "page", "boxes", "line_items"}} for pages with at least one line item.
+    Returns {page_idx: {"filename", "page", "boxes", "line_items"}} for pages with at least one line item
+    (with keep_pages_without_line_items for every page, pages without line items then have "line_items": []).
     Fields that are not in field_order are treated as background.
     """
     # owner[c] = index of the line item field that OCR text character c belongs to, -1 for none
@@ -86,7 +92,7 @@ def record_to_pages(record, field_order, unit="tokens"):
                 box["label"] = label
                 items.setdefault(item_idx, []).append(box)
 
-        if items:
+        if items or keep_pages_without_line_items:
             line_items = [sorted(item, key=lambda b: (field_order.index(b["label"]), b["segments"][0][0]))
                           for _, item in sorted(items.items())]
             pages[ocr_page["page_id"]] = {"filename": record["filename"], "page": ocr_page["page_id"],
