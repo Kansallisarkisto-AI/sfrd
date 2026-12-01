@@ -27,8 +27,8 @@ def fields_after(pairs, label):
     return sum(1 for a, k in pairs if a == label and k != label)
 
 
-def fit_model(unary_potentials, pairwise_potentials, unary_weight=1.0, pairwise_weight=0.5, pair_top_k=50,
-              skip_penalty=1.0):
+def fit_model(unary_potentials, pairwise_potentials, unary_weight=1.0, pairwise_weight=0.3, pair_top_k=50,
+              skip_penalty=3.0):
     """
     Label every box with exactly one label (a field label or BACKGROUND_LABEL), maximizing the weighted unary
     potentials of the chosen labels plus the weighted pairwise potentials of the chosen edges, minus the cost of
