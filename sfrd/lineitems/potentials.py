@@ -37,7 +37,7 @@ BACKGROUND_LABEL = "background"
 # different pages). Position differences are ~0.01-0.1, so appearance weights are small.
 # Defaults were chosen on raw VRDU ad-buy form pages (tokens, default crop window, label_balance 0.5;
 # the PCA weight was chosen without label balance)
-DEFAULT_KNN_WEIGHTS = {"x": 1.0, "y": 0.03, "w": 1.0, "h": 1.0, "hog": 0.4, "pca": 0.1}
+DEFAULT_KNN_WEIGHTS = {"x": 1.0, "y": 0.1, "w": 1.0, "h": 1.0, "hog": 0.4, "pca": 0.1}
 
 # prior std of line item offsets [dx, dy] relative to page size, used when a pair has few samples.
 # x: median spread of pairs with >= 5 samples in VRDU ad-buy forms (~0.015). y: spreads inside a row are tiny,

@@ -11,7 +11,13 @@ The project previously used date-based versioning, but is using version numbers 
 - `fit_model(..., return_edges=True)` also returns the chosen chain edges and the solver status.
 - `sfrd.annotations_vrdu.line_item_fields_from_meta()` and `record_to_pages(..., keep_pages_without_line_items=True)`.
 
+- `sfrd.lineitems.preprocessing`: glue OCR sub-tokens without whitespace between them (e.g. a date tokenized as `05`, `/`, `26`, `/`, `20`) into words before the potentials. Training pages are cut at annotated label changes (`glue_training_page`), the test page where the token level unary potential confidently changes label (`glue_test_annotation`). This fixes most line items that lost tokens to a fragmented neighbouring chain.
+- `sfrd.lineitems.postprocessing.drop_small_line_items`: drop fitted line items with fewer fields than any training line item (header rows, totals, addresses).
+- OCR units from `sfrd.annotations_vrdu.ocr_boxes()` have a `glued` flag, and pages from `record_to_pages()` have `line_item_texts`, the annotated VRDU field texts of every line item on the page.
+- `sfrd.lineitems.tests`: `--no_glue`, `--glue_min_prob` and `--keep_small` options.
+
 ### Changed
+- `sfrd.lineitems.tests` scores line items by exact string matching of every field against the annotated VRDU texts (previously the sets of OCR units were compared, which does not check the extracted text and does not work for glued units).
 - The top-level `sfrd` names are imported lazily, so `import sfrd.lineitems` no longer loads the alignment stack (torch, numba, SimpleITK, ...). `from sfrd import align_pages` etc. work as before.
 
 ## v0.2.0

@@ -14,6 +14,13 @@ from .potentials import (
     BACKGROUND_LABEL,
     PRIOR_OFFSET_STD,
 )
+from .preprocessing import (
+    merge_boxes,
+    glue_runs,
+    glue_training_page,
+    glue_test_annotation,
+)
+from .postprocessing import drop_small_line_items
 from .optimization import (
     fit_model,
     skipped_fields,
@@ -45,4 +52,9 @@ __all__ = [
     "fields_after",
     "top_k_edges_per_box",
     "prune_dominated_edges",
+    "merge_boxes",
+    "glue_runs",
+    "glue_training_page",
+    "glue_test_annotation",
+    "drop_small_line_items",
 ]

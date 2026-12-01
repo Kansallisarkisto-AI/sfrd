@@ -6,19 +6,27 @@
 # (the tokens of removed line items are removed from the page, as if it had fewer rows).
 # test_minimal_sample() also checks every appearance mode with one line item and no other boxes (too few for PCA).
 # Raw VRDU pages are used as is (pages of one document share a template, in practice they would be aligned with SfRD first).
+# By default OCR sub-tokens are glued into words before the potentials (training pages with their annotations, the
+# test page with a token level unary potential, see sfrd/lineitems/preprocessing.py), and fitted line items with fewer
+# fields than any training line item are dropped (see sfrd/lineitems/postprocessing.py).
+# Line items are scored by exact string matching of every field against the annotated VRDU texts.
 #
 # Usage: python -m sfrd.lineitems.tests /path/to/vrdu/ad-buy-form [--seed 0] [--runs 1] [--unit tokens]
-#            [--appearance hog] [--train_pages N] [--train_line_items M] [--benchmark]
+#            [--appearance hog] [--train_pages N] [--train_line_items M] [--no_glue] [--glue_min_prob 0.3] [--keep_small]
+#            [--benchmark]
 
 import argparse
 import random
 import warnings
+from collections import Counter
 
 import numpy as np
 
 from sfrd.annotations_vrdu import find_line_item_documents, add_images
-from sfrd.lineitems import unary_potential, pairwise_potential, allowed_pairs, BACKGROUND_LABEL
+from sfrd.lineitems import unary_potential, pairwise_potential, allowed_pairs, min_line_item_fields, BACKGROUND_LABEL
 from sfrd.lineitems.optimization import fit_model
+from sfrd.lineitems.preprocessing import glue_test_annotation, glue_training_page
+from sfrd.lineitems.postprocessing import drop_small_line_items
 
 
 def limit_training(pages, max_pages=None, max_line_items=None):
@@ -42,26 +50,100 @@ def check_potentials(U, labels, P, pairs, n):
         assert potential.shape == (n, n)
 
 
-def evaluate(test_page, train_pages, unary=unary_potential, pairwise=pairwise_potential, **unary_kwargs):
+def unit_ground_truth(test_page, units):
+    """
+    Ground truth label and line item index of each unit of the test page, from the token annotations: units are
+    test page boxes, or glued units with "token_index" (the indices in test_page["boxes"] of the tokens they were
+    made from). A glued unit gets the label and line item of the majority of its tokens.
+    Returns (labels, items), items[p] is None for units in no line item.
+    """
+    item_of = {id(box): k for k, item in enumerate(test_page["line_items"]) for box in item}
+    token_truth = [(box["label"], item_of.get(id(box))) for box in test_page["boxes"]]
+    labels, items = [], []
+    for p, unit in enumerate(units):
+        if "token_index" not in unit:
+            label, item = token_truth[p]
+        else:
+            votes = Counter(token_truth[t] for t in unit["token_index"])
+            label, item = votes.most_common(1)[0][0]
+        labels.append(label)
+        items.append(item)
+    return labels, items
+
+
+def line_item_texts(units, fitted_labels, fitted_items):
+    """
+    Field texts of fitted line items: the texts of the units of each field concatenated in OCR text order,
+    stripped of surrounding whitespace. Returns [{field: text}, ...]
+    """
+    texts = []
+    for item in fitted_items:
+        fields = {}
+        for p in sorted(item, key=lambda p: (units[p]["segments"][0][0] if units[p].get("segments") else p)):
+            fields[fitted_labels[p]] = fields.get(fitted_labels[p], "") + units[p].get("text", "")
+        texts.append({label: text.strip() for label, text in fields.items()})
+    return texts
+
+
+def true_line_item_texts(test_page):
+    """
+    Ground truth field texts of the test page line items. VRDU pages have the annotated texts
+    ("line_item_texts", see sfrd.annotations_vrdu), otherwise they are built from the token line items.
+    """
+    if "line_item_texts" in test_page:
+        return test_page["line_item_texts"]
+    index = {id(box): p for p, box in enumerate(test_page["boxes"])}
+    return line_item_texts(test_page["boxes"], [box["label"] for box in test_page["boxes"]],
+                           [[index[id(box)] for box in item] for item in test_page["line_items"]])
+
+
+def count_matching_line_items(fitted, true):
+    """
+    Number of fitted line items that exactly match a true line item, as in the VRDU evaluation toolkit
+    (benchmark_utils.get_matching_result_per_doc) but with exact string matching: a fitted line item is correct
+    only if it has exactly the fields of a true line item and the text of every field is exactly the annotated
+    text (after stripping surrounding whitespace). No partial credit. Each true line item can be matched once
+    (multiset intersection, so identical line items on one page are counted correctly).
+    """
+    def key(item):
+        return tuple(sorted(item.items()))
+    return sum((Counter(map(key, fitted)) & Counter(map(key, true))).values())
+
+
+def evaluate(test_page, train_pages, unary=unary_potential, pairwise=pairwise_potential, glue=True,
+             glue_min_prob=0.3, drop_small=True, **unary_kwargs):
     """
     Potentials for test_page from train_pages, scored against the test page annotations.
+    glue: glue OCR sub-tokens into words before the potentials (see sfrd.lineitems.preprocessing). Training pages
+    are glued with their annotations, the test page with the token level unary potential (glue_min_prob).
+    drop_small: drop fitted line items with fewer fields than any training line item (see
+    sfrd.lineitems.postprocessing.drop_small_line_items()).
     Returns [field correct, field total, background correct, background total, pairs correct, pairs total]
     for the unary potential and the pairwise potential, followed by the same six counts for the labeling of fit_model(),
     followed by [line items correct, line items extracted, line items true] for the line items of fit_model()
-    (see line_item_f1())
+    (see line_item_f1()). The first twelve counts are per unit (glued units take the majority annotation of their
+    tokens), the line item counts compare field texts exactly (see count_matching_line_items()).
     """
     # inference input: OCR units and image only, annotations discarded
     test_annotation = {"image": test_page["image"],
-                       "boxes": [{key: box[key] for key in ("x", "y", "w", "h", "text")} for box in test_page["boxes"]]}
+                       "boxes": [{key: box[key] for key in ("x", "y", "w", "h", "text", "segments", "glued")
+                                  if key in box} for box in test_page["boxes"]]}
+    if glue:
+        token_index = {id(box): p for p, box in enumerate(test_annotation["boxes"])}
+        test_annotation = glue_test_annotation(test_annotation, train_pages, min_prob=glue_min_prob,
+                                               unary=unary, **unary_kwargs)
+        for unit in test_annotation["boxes"]:
+            unit["token_index"] = [token_index[id(token)] for token in unit["tokens"]]
+        train_pages = [glue_training_page(page) for page in train_pages]
+    units = test_annotation["boxes"]
 
     # ground truth, only for scoring
-    true_labels = [box["label"] for box in test_page["boxes"]]
-    true_item = {}  # box index -> line item index
-    index = {id(box): p for p, box in enumerate(test_page["boxes"])}
-    for item_idx, item in enumerate(test_page["line_items"]):
-        for box in item:
-            true_item[index[id(box)]] = item_idx
-    n = len(true_labels)
+    true_labels, true_unit_item = unit_ground_truth(test_page, units)
+    true_item = {p: k for p, k in enumerate(true_unit_item) if k is not None}  # unit index -> line item index
+    true_items = [[] for _ in test_page["line_items"]]  # units of each true line item, in unit order
+    for p, k in true_item.items():
+        true_items[k].append(p)
+    n = len(units)
 
     U, labels = unary(test_annotation, train_pages, **unary_kwargs)
     P = pairwise(test_annotation, train_pages)
@@ -79,42 +161,41 @@ def evaluate(test_page, train_pages, unary=unary_potential, pairwise=pairwise_po
     # partner of p (pairwise + unary of the partner) a unit with label b in the same line item
     # (pairs that are not allowed count as misses)
     pair_total = pair_correct = 0
-    for item in test_page["line_items"]:
+    for item in true_items:
         for i in range(len(item)):
             for j in range(i + 1, len(item)):
-                a, b = item[i]["label"], item[j]["label"]
+                p, q = item[i], item[j]
+                a, b = true_labels[p], true_labels[q]
                 pair_total += 1
                 if (a, b) not in P:
                     continue
-                p = index[id(item[i])]
                 best = np.argmax(P[(a, b)][p] + U[:, labels.index(b)])
                 pair_correct += true_item.get(best) == true_item[p] and true_labels[best] == b
 
     # labeling: fit_model() on the potentials, scored like the unary labels. A true pair counts as correct if both of
     # its units got their true labels and are in the same fitted line item
     fitted, fitted_items, _ = fit_model((U, labels), P)
+    if drop_small:
+        fitted, fitted_items = drop_small_line_items(fitted, fitted_items, min_line_item_fields(train_pages))
     fit_field_correct = sum(fitted[p] == true_labels[p] for p in fields)
     fit_background_correct = sum(fitted[p] == BACKGROUND_LABEL for p in background)
     fitted_item = {p: k for k, item in enumerate(fitted_items) for p in item}
     fit_pair_correct = 0
-    for item in test_page["line_items"]:
+    for item in true_items:
         for i in range(len(item)):
             for j in range(i + 1, len(item)):
-                p, q = index[id(item[i])], index[id(item[j])]
-                fit_pair_correct += (fitted[p] == item[i]["label"] and fitted[q] == item[j]["label"]
+                p, q = item[i], item[j]
+                fit_pair_correct += (fitted[p] == true_labels[p] and fitted[q] == true_labels[q]
                                      and p in fitted_item and fitted_item[p] == fitted_item.get(q))
 
-    # line items scored as in the VRDU evaluation toolkit (benchmark_utils.get_matching_result_per_doc): a fitted line
-    # item is correct only if it has exactly the fields of a true line item and every field matches, no partial
-    # credit. VRDU compares field texts, here the units themselves are compared: a line item is the set of its
-    # (unit, label) pairs, so two are equal iff they have the same fields with the same units in each field
-    true_items = {frozenset((index[id(box)], box["label"]) for box in item) for item in test_page["line_items"]}
-    fitted_line_items = {frozenset((p, fitted[p]) for p in item) for item in fitted_items}
-    items_correct = len(true_items & fitted_line_items)
+    # line items: exact string match of every field against the annotated texts (see count_matching_line_items())
+    fitted_texts = line_item_texts(units, fitted, fitted_items)
+    true_texts = true_line_item_texts(test_page)
+    items_correct = count_matching_line_items(fitted_texts, true_texts)
 
     return np.array([field_correct, len(fields), background_correct, len(background), pair_correct, pair_total,
                      fit_field_correct, len(fields), fit_background_correct, len(background), fit_pair_correct,
-                     pair_total, items_correct, len(fitted_line_items), len(true_items)])
+                     pair_total, items_correct, len(fitted_texts), len(true_texts)])
 
 
 def line_item_f1(scores):
@@ -136,13 +217,15 @@ def format_scores(scores):
             f"precision {precision:.3f}, recall {recall:.3f}, F1 {f1:.3f}")
 
 
-def test_potentials(dataset_dir, documents, rng, max_pages=None, max_line_items=None, appearance="hog"):
+def test_potentials(dataset_dir, documents, rng, max_pages=None, max_line_items=None, appearance="hog", glue=True,
+                    glue_min_prob=0.3, drop_small=True):
     filename, pages = rng.choice(documents)
     pages = add_images(dataset_dir, pages)
     test_page = rng.choice(pages)
     train_pages = limit_training([page for page in pages if page is not test_page], max_pages, max_line_items)
 
-    scores = evaluate(test_page, train_pages, appearance=appearance)
+    scores = evaluate(test_page, train_pages, appearance=appearance, glue=glue, glue_min_prob=glue_min_prob,
+                      drop_small=drop_small)
     print(f"{filename} page {test_page['page']} (trained on {len(train_pages)} pages, "
           f"{sum(len(page['line_items']) for page in train_pages)} line items): {len(test_page['boxes'])} units, "
           f"{len(test_page['line_items'])} line items")
@@ -151,7 +234,7 @@ def test_potentials(dataset_dir, documents, rng, max_pages=None, max_line_items=
 
 
 def benchmark(dataset_dir, documents, rng, runs, appearances=("hog", "pca", "none"),
-              scenarios=((None, None), (1, None), (1, 1))):
+              scenarios=((None, None), (1, None), (1, 1)), glue=True, glue_min_prob=0.3, drop_small=True):
     """Compare appearance modes with all / limited training (max pages, max line items) on the same random test pages"""
     cases = []
     for filename, pages in rng.sample(documents, min(runs, len(documents))):
@@ -166,7 +249,9 @@ def benchmark(dataset_dir, documents, rng, runs, appearances=("hog", "pca", "non
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore")
                 scores = sum(evaluate(test_page, limit_training(train_pages, max_pages, max_line_items),
-                                      appearance=appearance) for test_page, train_pages in cases)
+                                      appearance=appearance, glue=glue, glue_min_prob=glue_min_prob,
+                                      drop_small=drop_small)
+                             for test_page, train_pages in cases)
             print(f"  pages {max_pages or 'all'}, line items {max_line_items or 'all'}, {appearance:4s}: "
                   f"{scores[0] / scores[1]:.3f} {scores[2] / scores[3]:.3f} {scores[4] / scores[5]:.3f}  "
                   f"{scores[6] / scores[7]:.3f} {scores[8] / scores[9]:.3f} {scores[10] / scores[11]:.3f}  "
@@ -200,6 +285,12 @@ def main():
     parser.add_argument("--appearance", default="hog", help="appearance features: hog | pca | none")
     parser.add_argument("--train_pages", type=int, default=None, help="max number of training pages")
     parser.add_argument("--train_line_items", type=int, default=None, help="max number of line items per training page")
+    parser.add_argument("--no_glue", action="store_true",
+                        help="classify the OCR units as they are, without gluing sub-tokens into words")
+    parser.add_argument("--glue_min_prob", type=float, default=0.3,
+                        help="min token unary probability for a label change to cut a glued word on the test page")
+    parser.add_argument("--keep_small", action="store_true",
+                        help="keep fitted line items with fewer fields than any training line item")
     parser.add_argument("--benchmark", action="store_true",
                         help="compare appearance modes with all training pages, 1 page, and 1 page with 1 line item")
     args = parser.parse_args()
@@ -211,13 +302,14 @@ def main():
     test_minimal_sample(args.dataset_dir, documents, rng)
 
     if args.benchmark:
-        benchmark(args.dataset_dir, documents, rng, args.runs)
+        benchmark(args.dataset_dir, documents, rng, args.runs, glue=not args.no_glue, glue_min_prob=args.glue_min_prob,
+                  drop_small=not args.keep_small)
         return
 
     totals = np.zeros(15, dtype=int)
     for _ in range(args.runs):
         totals += test_potentials(args.dataset_dir, documents, rng, args.train_pages, args.train_line_items,
-                                  args.appearance)
+                                  args.appearance, not args.no_glue, args.glue_min_prob, not args.keep_small)
 
     if args.runs > 1:
         print("total: " + format_scores(totals))

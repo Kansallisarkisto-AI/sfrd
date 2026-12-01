@@ -5,15 +5,21 @@
 # One page annotation is a dict (the format used by sfrd.lineitems):
 #   {"filename": str, "page": int, "image": BGR np.ndarray,
 #    "boxes": [{"label": str, "x": float, "y": float, "w": float, "h": float, "text": str, "segments": list}, ...],
-#    "line_items": [[box, box, ...], ...]}
+#    "line_items": [[box, box, ...], ...],
+#    "line_item_texts": [{field: text, ...}, ...]}
 # "boxes" holds every OCR unit on the page. x, y is the top left corner, coordinates are relative to page size (0..1).
 # Each unit is labeled with the line item field it overlaps most (in OCR text characters), or BACKGROUND_LABEL.
 # A line item holds its units in canonical field order (the order of meta.json), and in OCR order inside a field.
 # Tokens of unrepeated fields (e.g. advertiser) are background, since they are not line item fields.
+# "glued" is True for a unit with no whitespace before the next unit of the same OCR line (see
+# sfrd.lineitems.preprocessing for gluing sub-tokens into words).
+# "line_item_texts" is the ground truth for scoring: the annotated text of every field of every line item with
+# fields on the page (stripped of surrounding whitespace), as given in the VRDU annotations.
 #
 # SfRD expects pages to be aligned to a common frame beforehand. Raw pages of one VRDU document
 # share a template, so they are used as is for testing.
 
+import bisect
 import gzip
 import json
 from pathlib import Path
@@ -45,14 +51,31 @@ def line_item_fields(dataset_dir):
 
 
 def ocr_boxes(ocr_page, unit="tokens"):
-    """Unlabeled boxes of the OCR units (tokens | lines | paragraphs | blocks) of one VRDU OCR page, no annotations used"""
-    boxes = []
+    """
+    Unlabeled boxes of the OCR units (tokens | lines | paragraphs | blocks) of one VRDU OCR page, no annotations used.
+    Each box has "glued": True if its text has no trailing whitespace and the next unit is on the same OCR line.
+    """
+    line_starts, line_ends = [], []
+    for line in sorted((line["segments"][0][0], line["segments"][-1][1]) for line in ocr_page.get("lines", [])
+                       if line.get("segments")):
+        line_starts.append(line[0])
+        line_ends.append(line[1])
+
+    def line_of(start):
+        k = bisect.bisect_right(line_starts, start) - 1
+        return k if k >= 0 and start < line_ends[k] else -1
+
+    boxes, lines = [], []
     for ocr_unit in ocr_page[unit]:
         if not ocr_unit["text"].strip():
             continue
         _, x1, y1, x2, y2 = ocr_unit["bbox"]
         boxes.append({"x": x1, "y": y1, "w": x2 - x1, "h": y2 - y1,
                       "text": ocr_unit["text"], "segments": ocr_unit["segments"]})
+        lines.append(line_of(ocr_unit["segments"][0][0]))
+    for k, box in enumerate(boxes):
+        box["glued"] = (not box["text"][-1].isspace() and k + 1 < len(boxes)
+                        and lines[k] >= 0 and lines[k] == lines[k + 1])
     return boxes
 
 
@@ -66,16 +89,21 @@ def record_to_pages(record, field_order, unit="tokens", keep_pages_without_line_
     # owner[c] = index of the line item field that OCR text character c belongs to, -1 for none
     owner = np.full(len(record["ocr"]["text"]), -1)
     fields = []  # (label, line item index)
+    texts = {}  # page -> ground truth line items {field: text} with fields on that page
     n_items = 0
     for names, values in record["annotations"]:
         if not isinstance(names, list):  # unrepeated field, not a line item
             continue
         for item in values:  # in practice one line item per annotation entry
-            for name, (_text, _bbox, segments) in zip(names, item):
+            item_texts = {}
+            for name, (text, bbox, segments) in zip(names, item):
                 if name in field_order:
                     for start, end in segments:
                         owner[start:end] = len(fields)
                     fields.append((name, n_items))
+                    item_texts.setdefault(bbox[0], {})[name] = text.strip()
+            for page_idx, page_texts in item_texts.items():
+                texts.setdefault(page_idx, []).append(page_texts)
             n_items += 1
 
     pages = {}
@@ -96,7 +124,8 @@ def record_to_pages(record, field_order, unit="tokens", keep_pages_without_line_
             line_items = [sorted(item, key=lambda b: (field_order.index(b["label"]), b["segments"][0][0]))
                           for _, item in sorted(items.items())]
             pages[ocr_page["page_id"]] = {"filename": record["filename"], "page": ocr_page["page_id"],
-                                          "boxes": boxes, "line_items": line_items}
+                                          "boxes": boxes, "line_items": line_items,
+                                          "line_item_texts": texts.get(ocr_page["page_id"], [])}
 
     return pages
 
