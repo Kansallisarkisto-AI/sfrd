@@ -323,7 +323,7 @@ def unary_potential(test_annotation, pooled_training_annotations, k=9, weights=N
         # PCA fitted on training crops, scaled so that the PCA features have unit total variance
         train_pixels = np.array([crop.ravel() / 255.0 for crop in train_crops])
         test_pixels = np.array([crop.ravel() / 255.0 for crop in test_crops])
-        pca = PCA(n_components=min(pca_components, len(train))).fit(train_pixels)
+        pca = PCA(n_components=min(pca_components, len(train)), whiten=True).fit(train_pixels)
         scale = weights["pca"] / np.sqrt(max(pca.explained_variance_.sum(), 1e-12))
         train_appearance = pca.transform(train_pixels) * scale
         test_appearance = pca.transform(test_pixels) * scale
