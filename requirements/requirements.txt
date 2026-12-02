@@ -46,6 +46,8 @@ h11==0.16.0
     # via httpcore2
 hf-xet==1.7.0
     # via huggingface-hub
+highspy==1.16.0
+    # via sfrd (pyproject.toml)
 httpcore2==2.16.0
     # via httpx2
 httpx2==2.16.0
@@ -106,6 +108,7 @@ numpy==2.5.4
     # via
     #   sfrd (pyproject.toml)
     #   contourpy
+    #   highspy
     #   imagehash
     #   imageio
     #   matplotlib

@@ -17,6 +17,7 @@ The project previously used date-based versioning, but is using version numbers 
 - `sfrd.lineitems.tests`: `--no_glue`, `--glue_min_prob` and `--keep_small` options.
 
 ### Changed
+- `sfrd.lineitems.optimization.fit_model` solves the labeling with HiGHS (`highspy`) instead of CP-SAT: the same optimum, solved several times faster.
 - `sfrd.lineitems.tests` scores line items by exact string matching of every field against the annotated VRDU texts (previously the sets of OCR units were compared, which does not check the extracted text and does not work for glued units).
 - The top-level `sfrd` names are imported lazily, so `import sfrd.lineitems` no longer loads the alignment stack (torch, numba, SimpleITK, ...). `from sfrd import align_pages` etc. work as before.
 

@@ -1,5 +1,5 @@
+import highspy
 import numpy as np
-from ortools.sat.python import cp_model
 
 from ..unionfind import UnionFind
 from .potentials import BACKGROUND_LABEL
@@ -110,8 +110,8 @@ def fit_model(unary_potentials, pairwise_potentials, unary_weight=1.0, pairwise_
     minus skip cost, edges between boxes and labels with a finite potential). An edge is possible if it is in the
     top pair_top_k of either of its boxes.
     Then edges that cannot be in any optimal labeling are dropped (see prune_dominated_edges()), with prune_margin
-    as a safety margin for the solver's float to integer scaling of the objective. This does not change the optimum,
-    only makes the model smaller.
+    as a safety margin for the solver's numerical tolerances. This does not change the optimum, only makes the model
+    smaller.
     time_limit: optional solver time limit in seconds (None = solve to optimality). With a limit the best labeling
     found so far is returned, which may not be optimal.
     return_edges: also return the chosen edges and the solver status (e.g. for visualizing the chains)
@@ -154,77 +154,71 @@ def fit_model(unary_potentials, pairwise_potentials, unary_weight=1.0, pairwise_
         before = after = {a: 0 for a in line_labels}
     edges = prune_dominated_edges(edges, U, line_labels, before, after, unary_weight, skip_penalty, prune_margin)
 
-    model = cp_model.CpModel()
-
-    # box_labels[p, a]: box p has label labels[a]. Every box has exactly one label
-    box_labels = {(p, a): model.new_bool_var(f"box{p}_{labels[a]}") for p in range(n) for a in range(len(labels))}
-    for p in range(n):
-        model.add_exactly_one(box_labels[p, a] for a in range(len(labels)))
-
-    # an edge gives both of its boxes their labels, and a box is only given a line item label by an edge
-    edge_vars = [model.new_bool_var(f"edge{p}_{q}_{labels[a]}_{labels[b]}") for p, q, a, b, _ in edges]
-    incident = {key: [] for key in box_labels if key[1] in line_labels}
-    for var, (p, q, a, b, _) in zip(edge_vars, edges):
-        model.add_implication(var, box_labels[p, a])
-        model.add_implication(var, box_labels[q, b])
-        incident[p, a].append(var)
-        incident[q, b].append(var)
-    for key, vars in incident.items():
-        model.add_bool_or(vars + [box_labels[key].Not()])
-
-    # chains: at most one outgoing and at most one incoming edge per box
-    out_edges = [[] for _ in range(n)]
-    in_edges = [[] for _ in range(n)]
-    for var, (p, q, _, _, _) in zip(edge_vars, edges):
-        out_edges[p].append(var)
-        in_edges[q].append(var)
-    for vars in out_edges + in_edges:
-        if len(vars) > 1:
-            model.add_at_most_one(vars)
-
-    # missing fields at the start and end of line items. For box p with line item label a:
-    # starts = box_labels[p, a] - (edges into (p, a)), ends = box_labels[p, a] - (edges out of (p, a)), both 0 or 1.
-    # The objective is built as one weighted sum (much faster than chaining + on expressions):
-    # unary_weight * U of the labels + edge values - skip_penalty * (before * starts + after * ends)
-    obj_vars = list(box_labels.values())
-    obj_coeffs = [float(unary_weight * U[p, a]) for p, a in box_labels]
-    obj_vars += edge_vars
-    obj_coeffs += [float(value) for _, _, _, _, value in edges]
-    if skip_penalty:
-        for (p, a) in incident:
-            cost = skip_penalty * (before[a] + after[a])
-            if cost:
-                obj_vars.append(box_labels[p, a])
-                obj_coeffs.append(-float(cost))
-        for var, (p, q, a, b, _) in zip(edge_vars, edges):
-            cost = skip_penalty * (after[a] + before[b])  # the edge ends no chain at (p, a), starts none at (q, b)
-            if cost:
-                obj_vars.append(var)
-                obj_coeffs.append(float(cost))
-    model.maximize(cp_model.LinearExpr.weighted_sum(obj_vars, obj_coeffs))
-
-    solver = cp_model.CpSolver()
+    h = highspy.Highs()
+    h.setOptionValue("output_flag", False)
+    #h.setOptionValue("parallel", "on")
+    #h.setOptionValue("threads", 16)
+    h.setOptionValue("mip_rel_gap", 0.01)  # solve to 1% gap
     if time_limit is not None:
-        solver.parameters.max_time_in_seconds = float(time_limit)
-    status = solver.solve(model)
-    if status not in (cp_model.OPTIMAL, cp_model.FEASIBLE):
-        raise RuntimeError(f"fit_model: no labeling found (solver status {solver.status_name(status)})")
+        h.setOptionValue("time_limit", float(time_limit))
 
-    result = [next(labels[a] for a in range(len(labels)) if solver.boolean_value(box_labels[p, a]))
-              for p in range(n)]
+    # every chosen label and edge has a constant value, so the objective is set as the variables' costs:
+    # unary_weight * U of the labels + edge values - skip_penalty * (before * starts + after * ends), with
+    # starts = box_labels[p, a] - (edges into (p, a)), ends = box_labels[p, a] - (edges out of (p, a)), both 0 or 1.
+    # A line item label costs the skips at both chain ends, and an edge refunds the end at p and the start at q
+    out_edges = {(p, a): [] for p in range(n) for a in line_labels}
+    in_edges = {(p, a): [] for p in range(n) for a in line_labels}
+    for e, (p, q, a, b, _) in enumerate(edges):
+        out_edges[p, a].append(e)
+        in_edges[q, b].append(e)
+    label_cost = np.array([skip_penalty * (before[a] + after[a]) if a in line_labels else 0.0
+                           for a in range(len(labels))])
+    # a box can only have a line item label if an edge gives it that label
+    label_ub = np.ones((n, len(labels)))
+    for (p, a) in out_edges:
+        if not out_edges[p, a] and not in_edges[p, a]:
+            label_ub[p, a] = 0.0
+
+    # box_labels[p, a]: box p has label labels[a]
+    box_labels = h.addBinaries(n, len(labels), obj=(unary_weight * U - label_cost).ravel().tolist(),
+                               ub=label_ub.ravel().tolist())
+    edge_vars = h.addBinaries(len(edges), obj=[value + skip_penalty * (after[a] + before[b])
+                                               for _, _, a, b, value in edges])
+
+    # every box has exactly one label
+    h.addConstrs(box_labels.sum(axis=1) == 1)
+    # an edge gives both of its boxes their labels, and a box with a line item label has an edge. Chains: at most one
+    # outgoing and at most one incoming edge per (box, label), and so per box since a box has only one label
+    for (p, a), out in out_edges.items():
+        if label_ub[p, a]:
+            if out:
+                h.addConstr(h.qsum(edge_vars[out]) <= box_labels[p, a])
+            if in_edges[p, a]:
+                h.addConstr(h.qsum(edge_vars[in_edges[p, a]]) <= box_labels[p, a])
+            h.addConstr(box_labels[p, a] <= h.qsum(edge_vars[out + in_edges[p, a]]))
+
+    h.maximize()
+    status = h.getModelStatus()
+    if status == highspy.HighsModelStatus.kOptimal:
+        status_name = "OPTIMAL"
+    elif h.getInfo().primal_solution_status == highspy.SolutionStatus.kSolutionStatusFeasible:
+        status_name = "FEASIBLE"  # stopped by the time limit with a labeling
+    else:
+        raise RuntimeError(f"fit_model: no labeling found (solver status {h.modelStatusToString(status)})")
+
+    result = [labels[a] for a in h.vals(box_labels).argmax(axis=1)]
+    chosen_edges = [edge for edge, value in zip(edges, h.vals(edge_vars)) if value > 0.5]
 
     # line items: connected components of the chosen edges
     uf = UnionFind()
-    for var, (p, q, _, _, _) in zip(edge_vars, edges):
-        if solver.boolean_value(var):
-            uf.union(p, q)
+    for p, q, _, _, _ in chosen_edges:
+        uf.union(p, q)
     components = {}
     for p in uf.p:
         components.setdefault(uf.find(p), []).append(p)
     line_items = sorted(sorted(component) for component in components.values())
 
     if return_edges:
-        chosen = [(p, q, labels[a], labels[b]) for var, (p, q, a, b, _) in zip(edge_vars, edges)
-                  if solver.boolean_value(var)]
-        return result, line_items, solver.objective_value, chosen, solver.status_name(status)
-    return result, line_items, solver.objective_value
+        chosen = [(p, q, labels[a], labels[b]) for p, q, a, b, _ in chosen_edges]
+        return result, line_items, h.getObjectiveValue(), chosen, status_name
+    return result, line_items, h.getObjectiveValue()
