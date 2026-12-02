@@ -20,7 +20,6 @@ import warnings
 
 import cv2
 import numpy as np
-from scipy.stats import norm
 from sklearn.decomposition import PCA
 from sklearn.neighbors import NearestNeighbors
 
@@ -84,11 +83,11 @@ def pairwise_offset_distributions(pooled_line_items, min_std=0.005, prior_std=PR
     distributions = {}
     for pair, d in offsets.items():
         d = np.array(d)
-        (mean_x, std_x), (mean_y, std_y) = norm.fit(d[:, 0]), norm.fit(d[:, 1])  # maximum likelihood fit per axis
         n = len(d)
-        std = np.sqrt((n * np.array([std_x, std_y]) ** 2 + prior_weight * np.array(prior_std) ** 2) / (n + prior_weight))
-        distributions[pair] = (np.array([mean_x, mean_y]), np.maximum(std, min_std))
-    
+        # sample mean and (maximum likelihood, ddof=0) variance per axis
+        var = (n * d.var(axis=0) + prior_weight * np.array(prior_std) ** 2) / (n + prior_weight)
+        distributions[pair] = (d.mean(axis=0), np.maximum(np.sqrt(var), min_std))
+
     return distributions
 
 
