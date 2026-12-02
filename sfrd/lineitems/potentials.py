@@ -118,13 +118,16 @@ def background_offset_distributions(pooled_training_annotations, min_std=0.005, 
     item_i and box b in item_j with (a.label, b.label) allowed, the offset b - a. Both orders of the two items are
     used, because line items have no canonical order relative to each other. Background OCR tokens are not used.
 
-    Few pairs have many samples, so each pair's mean and variance are shrunk toward the shared null (the samples of
-    all pairs pooled) with prior_weight pseudo-samples, like pairwise_offset_distributions() does with prior_std:
-        mean  = (n * fitted_mean + w * shared_mean) / (n + w)
-        std^2 = (n * fitted_std^2 + w * shared_std^2) / (n + w)
-    A pair never seen across line items gets the shared null. If there are fewer than two samples in total (no
-    training page has two line items), the shared null is mean 0 and std fallback_std per axis.
-    std is at least min_std.
+    Few pairs have many samples, so each pair's mean and variance (per axis) are shrunk toward the shared null
+    (all pairs' samples pooled) with a conjugate normal-inverse-gamma prior worth w = prior_weight samples:
+        mean  = (w * shared_mean + n * fitted_mean) / (w + n)
+        std^2 = (w * shared_std^2 + n * fitted_std^2 + w * n / (w + n) * (fitted_mean - shared_mean)^2) / (w + n)
+    fitted_std^2 is the ddof=0 variance. The last term widens the null when the pair's mean disagrees with the prior.
+    This is the exact posterior (Gelman et al., Bayesian Data Analysis, 3rd ed., eq. 3.7 with kappa_0 = nu_0 = w;
+    Murphy, "Conjugate Bayesian analysis of the Gaussian distribution", 2007; Wikipedia "Conjugate prior", row
+    "normal-inverse gamma"). pairwise_offset_distributions() is the same update without a prior on the mean.
+    A pair never seen across line items gets the shared null. With fewer than two samples in total (no training
+    page has two line items), the shared null is mean 0 and std fallback_std. std is at least min_std.
 
     pairs: allowed_pairs(pooled_training_annotations), if already computed
 
@@ -174,8 +177,11 @@ def background_offset_distributions(pooled_training_annotations, min_std=0.005, 
         if n == 0:
             mean, var = shared_mean, shared_std ** 2
         else:
-            mean = (n * d.mean(axis=0) + prior_weight * shared_mean) / (n + prior_weight)
-            var = (n * d.var(axis=0) + prior_weight * shared_std ** 2) / (n + prior_weight)
+            # normal-inverse-gamma posterior m_n and b_n / a_n (Gelman et al. BDA3 eq. 3.7; Murphy 2007)
+            fitted_mean = d.mean(axis=0)
+            mean = (n * fitted_mean + prior_weight * shared_mean) / (n + prior_weight)
+            var = (n * d.var(axis=0) + prior_weight * shared_std ** 2
+                   + prior_weight * n / (prior_weight + n) * (fitted_mean - shared_mean) ** 2) / (n + prior_weight)
         distributions[pair] = (mean, np.maximum(np.sqrt(var), min_std))
     return distributions
 
