@@ -20,6 +20,8 @@ import warnings
 
 import cv2
 import numpy as np
+from conjugate.distributions import NormalInverseGamma, StudentT
+from conjugate.models import normal, normal_predictive
 from sklearn.decomposition import PCA
 from sklearn.neighbors import NearestNeighbors
 
@@ -43,6 +45,10 @@ DEFAULT_KNN_WEIGHTS = {"x": 1.0, "y": 0.1, "w": 1.0, "h": 1.0, "hog": 0.4, "pca"
 # so the prior is the min_std floor, leaving room for residual misalignment
 PRIOR_OFFSET_STD = (0.015, 0.005)
 
+# prior pseudo-count of the mean of in-line-item offsets. The normal-inverse-gamma prior needs one, but the mean
+# should be the sample mean (there is no sensible prior location for it), so it is negligible
+FLAT_MEAN_PRIOR_WEIGHT = 1e-9
+
 
 def pooled_line_items(pooled_training_annotations):
     """All line items of all training pages in one list"""
@@ -60,19 +66,45 @@ def label_list(pooled_training_annotations):
     return sorted({box["label"] for ann in pooled_training_annotations for box in ann["boxes"]})
 
 
+def _normal_predictive(d, w, prior):
+    """
+    Posterior predictive (conjugate-models StudentT, per axis) of the samples d (n, 2) with weights w (n,) under the
+    NormalInverseGamma prior, or the prior predictive if there are no samples. The weights enter the sufficient
+    statistics (weighted sums and a fractional n = sum of weights), which is the normal-inverse-gamma update of the
+    power likelihood prod_i N(d_i | mu, sigma^2) ** w_i: sample i counts as w_i samples, also in the degrees of freedom.
+    """
+    if len(d) == 0:
+        return normal_predictive(distribution=prior)
+    posterior = normal(x_total=w @ d, x2_total=w @ d ** 2, n=w.sum(), prior=prior)
+    return normal_predictive(distribution=posterior)
+
+
 def pairwise_offset_distributions(pooled_line_items, min_std=0.005, prior_std=PRIOR_OFFSET_STD, prior_weight=2):
     """
-    Learn normal distribution of x and y offset between transitions inside line items
+    Learn the distribution of x and y offset between transitions inside line items, two independent univariate
+    distributions (diagonal variance)
 
     pooled_line_items: list of line items, each a list of dicts with "label", "x" and "y" (relative position inside page)
 
-    Returns: {(label_a, label_b): (mean, std)} with mean and std as arrays [dx, dy] of the offset b - a,
-    for all possible pairs inside line items, including pairs of units with the same label (e.g. words of one field)
+    Returns: {(label_a, label_b): StudentT} (conjugate-models posterior predictive) with mu, sigma arrays [dx, dy] of
+    the offset b - a and scalar degrees of freedom nu, for all possible pairs inside line items, including pairs of
+    units with the same label (e.g. words of one field). .dist is a scipy t, .dist.logpdf(d) gives the log density
+    of each axis for d of shape (..., 2).
     (uses canonical order inside line item so pairs are only made in the forward direction, with two for loops, for i in range (0,n): for j in range(i+1,n))
-    The fitted variance is combined with prior_std as prior_weight pseudo-samples:
-    std^2 = (n * fitted_std^2 + prior_weight * prior_std^2) / (n + prior_weight),
-    so a pair seen once gets a std near the prior and many samples override it. std is at least min_std.
+    Each axis is the posterior predictive of a normal likelihood with a normal-inverse-gamma prior (conjugate-models
+    normal() and normal_predictive()): the variance prior is max(prior_std, min_std) worth prior_weight
+    pseudo-samples, the mean has a negligible prior (FLAT_MEAN_PRIOR_WEIGHT), so the location is the sample mean.
+    With n samples of the pair (unweighted):
+        sigma^2 = (n + 1) / n * (n * fitted_std^2 + prior_weight * prior_std^2) / (n + prior_weight),  nu = n + prior_weight
+    (fitted_std^2 is the ddof=0 variance), so a pair seen once gets a wide, heavy tailed distribution near the prior
+    and many samples approach a normal distribution. sigma is not floored. prior_weight must be > 0.
     """
+    if prior_weight <= 0:
+        raise ValueError(f"prior_weight must be > 0 for a proper normal-inverse-gamma prior, got {prior_weight}")
+    prior_var = np.maximum(np.asarray(prior_std, dtype=float), min_std) ** 2
+    prior = NormalInverseGamma(mu=np.zeros(2), nu=FLAT_MEAN_PRIOR_WEIGHT, alpha=prior_weight / 2,
+                               beta=prior_weight * prior_var / 2)
+
     offsets = {}
     for item in pooled_line_items:
         for i in range(len(item)):
@@ -82,11 +114,8 @@ def pairwise_offset_distributions(pooled_line_items, min_std=0.005, prior_std=PR
 
     distributions = {}
     for pair, d in offsets.items():
-        d = np.array(d)
-        n = len(d)
-        # sample mean and (maximum likelihood, ddof=0) variance per axis
-        var = (n * d.var(axis=0) + prior_weight * np.array(prior_std) ** 2) / (n + prior_weight)
-        distributions[pair] = (d.mean(axis=0), np.maximum(np.sqrt(var), min_std))
+        d = np.array(d, dtype=float)
+        distributions[pair] = _normal_predictive(d, np.ones(len(d)), prior)
 
     return distributions
 
@@ -107,9 +136,9 @@ def allowed_pairs(pooled_training_annotations):
     return pairs
 
 def background_offset_distributions(pooled_training_annotations, min_std=0.005, prior_weight=2, fallback_std=0.5,
-                                    pairs=None):
+                                    pairs=None, line_item_weights=True):
     """
-    Null model of the pairwise potential: normal distribution of the offset b - a between a box with label_a and a
+    Null model of the pairwise potential: distribution of the offset b - a between a box with label_a and a
     box with label_b that are in DIFFERENT line items of the same training page. pairwise_potential() subtracts its
     log density from the in-line-item log density, so the potential is a log likelihood ratio,
     log p(offset | same item) - log p(offset | different items), as in Fellegi-Sunter record linkage.
@@ -118,33 +147,46 @@ def background_offset_distributions(pooled_training_annotations, min_std=0.005, 
     item_i and box b in item_j with (a.label, b.label) allowed, the offset b - a. Both orders of the two items are
     used, because line items have no canonical order relative to each other. Background OCR tokens are not used.
 
-    Few pairs have many samples, so each pair's mean and variance (per axis) are shrunk toward the shared null
-    (all pairs' samples pooled) with a conjugate normal-inverse-gamma prior worth w = prior_weight samples:
-        mean  = (w * shared_mean + n * fitted_mean) / (w + n)
-        std^2 = (w * shared_std^2 + n * fitted_std^2 + w * n / (w + n) * (fitted_mean - shared_mean)^2) / (w + n)
-    fitted_std^2 is the ddof=0 variance. The last term widens the null when the pair's mean disagrees with the prior.
-    This is the exact posterior (Gelman et al., Bayesian Data Analysis, 3rd ed., eq. 3.7 with kappa_0 = nu_0 = w;
-    Murphy, "Conjugate Bayesian analysis of the Gaussian distribution", 2007; Wikipedia "Conjugate prior", row
-    "normal-inverse gamma"). pairwise_offset_distributions() is the same update without a prior on the mean.
-    A pair never seen across line items gets the shared null. With fewer than two samples in total (no training
-    page has two line items), the shared null is mean 0 and std fallback_std. std is at least min_std.
+    line_item_weights: weight every sample of a page with m line items by 1 / (m - 1). Each label pair gets about
+    m (m - 1) offsets from the page, but every box is reused in about m - 1 of them (once per other line item), so
+    unweighted the null would count the page as m (m - 1) independent samples and get far more degrees of freedom
+    (lighter tails) than the same-item side. With the weights a page counts as about m samples per label pair. This
+    is the pairwise composite likelihood weight 1 / (n_i - 1) for clusters of size n_i (Zhao and Joe 2005;
+    Varin, Reid and Firth, "An overview of composite likelihood methods", Statistica Sinica 2011).
+
+    Each axis is the posterior predictive of a normal likelihood with a conjugate normal-inverse-gamma prior
+    (conjugate-models normal() and normal_predictive()) centered on the shared null (all pairs' samples pooled,
+    weighted), worth w = prior_weight samples: mu = shared_mean, nu = w, alpha = w / 2, beta = w * shared_std^2 / 2.
+    With W = sum of the pair's sample weights, the posterior point estimates are
+        mean  = (w * shared_mean + W * fitted_mean) / (w + W)
+        std^2 = (w * shared_std^2 + W * fitted_std^2 + w * W / (w + W) * (fitted_mean - shared_mean)^2) / (w + W)
+    (weighted, ddof=0; Gelman et al., Bayesian Data Analysis, 3rd ed., eq. 3.7 with kappa_0 = nu_0 = w; Murphy,
+    "Conjugate Bayesian analysis of the Gaussian distribution", 2007), and the predictive is a Student-t with that
+    location, scale std * sqrt((w + W + 1) / (w + W)) and nu = w + W degrees of freedom.
+    A pair never seen across line items gets the predictive of the prior. shared_std is at least min_std. With fewer
+    than two samples in total (no training page has two line items), the shared null is mean 0 and std fallback_std.
+    prior_weight must be > 0.
 
     pairs: allowed_pairs(pooled_training_annotations), if already computed
 
-    Returns: {(label_a, label_b): (mean, std)} with mean and std arrays [dx, dy], for every allowed pair.
+    Returns: {(label_a, label_b): StudentT} (conjugate-models posterior predictive) with mu, sigma arrays [dx, dy] and
+    scalar degrees of freedom nu, for every allowed pair.
     """
+    if prior_weight <= 0:
+        raise ValueError(f"prior_weight must be > 0 for a proper normal-inverse-gamma prior, got {prior_weight}")
     pairs = allowed_pairs(pooled_training_annotations) if pairs is None else pairs
-    offsets = {pair: [] for pair in pairs}
+    pair_list = list(pairs)
     # vectorized per page, in the order of the loops for i, item_a / for j, item_b / for a in item_a / for b in item_b
-    # (the order of the samples of a pair is kept, so the fitted means and variances are exactly the same)
     line_labels = sorted({label for pair in pairs for label in pair})
     label_index = {label: k for k, label in enumerate(line_labels)}
     pair_index = np.full((len(line_labels), len(line_labels)), -1)
-    pair_list = list(offsets)
     for k, (a, b) in enumerate(pair_list):
         pair_index[label_index[a], label_index[b]] = k
-    page_samples = []  # (pair index, dx, dy) arrays of each page
+    page_samples = []  # (pair index, dx, dy, weight) arrays of each page
     for ann in pooled_training_annotations:
+        m = len(ann["line_items"])
+        if m < 2:
+            continue  # no pairs of different line items on this page
         boxes = [(box, i) for i, item in enumerate(ann["line_items"]) for box in item]
         boxes = [(box, i) for box, i in boxes if box["label"] in label_index]  # labels in no allowed pair never match
         if len(boxes) < 2:
@@ -156,85 +198,83 @@ def background_offset_distributions(pooled_training_annotations, min_std=0.005, 
         a, b = np.nonzero((item[:, None] != item[None, :]) & (pair_index[label[:, None], label[None, :]] >= 0))
         order = np.lexsort((b, a, item[b], item[a]))  # item of a, item of b, a, b (boxes are in item order)
         a, b = a[order], b[order]
-        page_samples.append((pair_index[label[a], label[b]], x[b] - x[a], y[b] - y[a]))
+        pair_ids = pair_index[label[a], label[b]]
+        w = np.full(len(a), 1.0 / (m - 1) if line_item_weights else 1.0)
+        page_samples.append((pair_ids, x[b] - x[a], y[b] - y[a], w))
+
+    offsets = {pair: (np.zeros((0, 2)), np.zeros(0)) for pair in pair_list}
     if page_samples:
-        pair_ids, dxs, dys = (np.concatenate(column) for column in zip(*page_samples))
+        pair_ids, dxs, dys, ws = (np.concatenate(column) for column in zip(*page_samples))
         by_pair = np.argsort(pair_ids, kind="stable")  # pages in order, samples in order inside each pair
-        pair_ids, d = pair_ids[by_pair], np.stack([dxs[by_pair], dys[by_pair]], axis=1)
+        pair_ids, d, ws = pair_ids[by_pair], np.stack([dxs[by_pair], dys[by_pair]], axis=1), ws[by_pair]
         bounds = np.searchsorted(pair_ids, np.arange(len(pair_list) + 1))
         for k, pair in enumerate(pair_list):
-            offsets[pair] = d[bounds[k]:bounds[k + 1]]
+            offsets[pair] = (d[bounds[k]:bounds[k + 1]], ws[bounds[k]:bounds[k + 1]])
 
-    pooled = np.concatenate([np.reshape(ds, (-1, 2)) for ds in offsets.values()]) if offsets else np.zeros((0, 2))
+    pooled = np.concatenate([d for d, _ in offsets.values()]) if offsets else np.zeros((0, 2))
+    pooled_w = np.concatenate([w for _, w in offsets.values()]) if offsets else np.zeros(0)
     if len(pooled) >= 2:
-        shared_mean, shared_std = pooled.mean(axis=0), np.maximum(pooled.std(axis=0), min_std)
+        shared_mean = pooled_w @ pooled / pooled_w.sum()
+        shared_std = np.maximum(np.sqrt(pooled_w @ (pooled - shared_mean) ** 2 / pooled_w.sum()), min_std)
     else:
         shared_mean, shared_std = np.zeros(2), np.full(2, fallback_std)
+    prior = NormalInverseGamma(mu=shared_mean, nu=prior_weight, alpha=prior_weight / 2,
+                               beta=prior_weight * shared_std ** 2 / 2)
 
-    distributions = {}
-    for pair, d in offsets.items():
-        n = len(d)
-        if n == 0:
-            mean, var = shared_mean, shared_std ** 2
-        else:
-            # normal-inverse-gamma posterior m_n and b_n / a_n (Gelman et al. BDA3 eq. 3.7; Murphy 2007)
-            fitted_mean = d.mean(axis=0)
-            mean = (n * fitted_mean + prior_weight * shared_mean) / (n + prior_weight)
-            var = (n * d.var(axis=0) + prior_weight * shared_std ** 2
-                   + prior_weight * n / (prior_weight + n) * (fitted_mean - shared_mean) ** 2) / (n + prior_weight)
-        distributions[pair] = (mean, np.maximum(np.sqrt(var), min_std))
-    return distributions
-
-
-def _norm_logpdf(x, mean, std):
-    """norm.logpdf(x, mean, std) without scipy's per call overhead, same operations in the same order"""
-    z = (x - mean) / std
-    return (-z ** 2 / 2.0 - _NORM_PDF_LOGC) - np.log(std)
-
-
-_NORM_PDF_LOGC = np.log(np.sqrt(2 * np.pi))
+    return {pair: _normal_predictive(d, w, prior) for pair, (d, w) in offsets.items()}
 
 
 def pairwise_potential(test_annotation, pooled_training_annotations, min_std=0.005,
-                       prior_std=PRIOR_OFFSET_STD, prior_weight=0, null_prior_weight=2, null_std_at_least_same=False):
+                       prior_std=PRIOR_OFFSET_STD, prior_weight=2, null_prior_weight=2, df=None, line_item_weights=True):
     """
     Pairwise potentials between allowed pairs in test_annotation, based on line items in pooled training annotations.
 
     P[p, q] is the log likelihood ratio of the offset d = (dx, dy) from box p (with label_a) to box q (with label_b):
         P = log p(d | same line item) - log p(d | different line items)
-    with both densities diagonal Gaussians: same-item distributions from pairwise_offset_distributions(), null
-    distributions (boxes with the same labels in different line items) from background_offset_distributions().
+    with both densities products of two univariate Student-t distributions (x and y independent), with the location
+    and scale of the conjugate-models posterior predictives: same-item from pairwise_offset_distributions(), null
+    (boxes with the same labels in different line items) from background_offset_distributions().
     P > 0 means the offset is evidence for p and q being in the same line item, P < 0 evidence against.
 
-    null_std_at_least_same: if True, the null std of each axis is at least the same-item std of that axis. Where the
-    null is narrower than the same-item distribution (e.g. x offsets, which are column jitter both inside and across
-    line items) the log ratio is a convex quadratic and grows without bound far from the mean, so distant boxes get
-    large positive potentials. With the floor P is bounded above by sum of log(null std / same std) over the axes.
+    df: degrees of freedom of the t's.
+        None (default): one common df per pair, the smaller of the two predictives' df (the side with fewer
+            effective samples). With the same df nu on both sides, far from both means each axis contributes
+            nu * log(sigma_same / sigma_null) to P, so P is bounded above and below. That limit is positive on an
+            axis where the null is narrower than the same-item distribution (e.g. x: column jitter), and grows
+            with nu, which is why Gaussians (nu -> infinity) are unbounded there.
+        a number: that common df for every pair (smaller is more robust, larger approaches Gaussians).
+        "predictive": each side's own predictive df, the pdfs exactly as conjugate-models gives them. If the null
+            has more degrees of freedom on an axis, P grows without bound (logarithmically) far along that axis.
+    prior_weight, null_prior_weight: pseudo-sample weights of the same-item and null priors, both must be > 0
+    line_item_weights: weight null samples by 1 / (m - 1) for a page with m line items (see
+                       background_offset_distributions())
 
     Returns: {(label_a, label_b): P} for each allowed pair, P of shape (n_boxes, n_boxes).
     """
     pairs = allowed_pairs(pooled_training_annotations)
     same = pairwise_offset_distributions(pooled_line_items(pooled_training_annotations),
                                          min_std, prior_std, prior_weight)
-    null = background_offset_distributions(pooled_training_annotations, min_std, null_prior_weight, pairs=pairs)
+    null = background_offset_distributions(pooled_training_annotations, min_std, null_prior_weight, pairs=pairs,
+                                           line_item_weights=line_item_weights)
 
     boxes = test_annotation["boxes"]
     x = np.array([box["x"] for box in boxes], dtype=float)
     y = np.array([box["y"] for box in boxes], dtype=float)
     dx = np.subtract.outer(x, x).T  # dx[p, q] = x[q] - x[p]
     dy = np.subtract.outer(y, y).T  # dy[p, q] = y[q] - y[p]
+    d = np.stack([dx, dy], axis=-1)  # (n_boxes, n_boxes, 2), broadcasts against the [dx, dy] parameter arrays
 
     potentials = {}
     for a, b in pairs:
-        mean, std = same[(a, b)]
-        null_mean, null_std = null[(a, b)]
-        if null_std_at_least_same:
-            null_std = np.maximum(null_std, std)
-
-        log_same = _norm_logpdf(dx, mean[0], std[0]) + _norm_logpdf(dy, mean[1], std[1])
-        log_null = _norm_logpdf(dx, null_mean[0], null_std[0]) + _norm_logpdf(dy, null_mean[1], null_std[1])
-
-        P = (log_same - log_null).astype(np.float32)
+        same_ab, null_ab = same[(a, b)], null[(a, b)]
+        if isinstance(df, str):
+            if df != "predictive":
+                raise ValueError(f"unknown df {df!r}, use None, a number or 'predictive'")
+        else:
+            nu = min(same_ab.nu, null_ab.nu) if df is None else df
+            same_ab = StudentT(mu=same_ab.mu, sigma=same_ab.sigma, nu=nu)
+            null_ab = StudentT(mu=null_ab.mu, sigma=null_ab.sigma, nu=nu)
+        P = (same_ab.dist.logpdf(d) - null_ab.dist.logpdf(d)).sum(axis=-1).astype(np.float32)
         np.fill_diagonal(P, -np.inf)  # no edge from a box to itself
         potentials[(a, b)] = P
     return potentials
