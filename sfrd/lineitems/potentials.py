@@ -235,7 +235,7 @@ def pairwise_potential(test_annotation, pooled_training_annotations, min_std=0.0
         log_null = _norm_logpdf(dx, null_mean[0], null_std[0]) + _norm_logpdf(dy, null_mean[1], null_std[1])
 
         P = (log_same - log_null).astype(np.float32)
-        #np.fill_diagonal(P, -np.inf)  # no edge from a box to itself
+        np.fill_diagonal(P, -np.inf)  # no edge from a box to itself
         potentials[(a, b)] = P
     return potentials
 
