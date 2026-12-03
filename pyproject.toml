@@ -23,7 +23,8 @@ dependencies = [
   "ortools",
   "scipy",
   "highspy",
-  "nafrec"
+  "nafrec",
+  "conjugate-models"
 ]
 requires-python = ">=3.12"
 authors = [
