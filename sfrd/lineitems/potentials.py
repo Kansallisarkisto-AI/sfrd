@@ -225,7 +225,7 @@ def background_offset_distributions(pooled_training_annotations, min_std=0.005, 
 
 
 def pairwise_potential(test_annotation, pooled_training_annotations, min_std=0.005,
-                       prior_std=PRIOR_OFFSET_STD, prior_weight=2, null_prior_weight=2, df=None, line_item_weights=True):
+                       prior_std=PRIOR_OFFSET_STD, prior_weight=2, null_prior_weight=2, df="predictive", line_item_weights=True):
     """
     Pairwise potentials between allowed pairs in test_annotation, based on line items in pooled training annotations.
 
@@ -237,14 +237,14 @@ def pairwise_potential(test_annotation, pooled_training_annotations, min_std=0.0
     P > 0 means the offset is evidence for p and q being in the same line item, P < 0 evidence against.
 
     df: degrees of freedom of the t's.
-        None (default): one common df per pair, the smaller of the two predictives' df (the side with fewer
+        "predictive" (default): each side's own predictive df, the pdfs exactly as conjugate-models gives them. If the null
+            has more degrees of freedom on an axis, P grows without bound (logarithmically) far along that axis.
+        None: one common df per pair, the smaller of the two predictives' df (the side with fewer
             effective samples). With the same df nu on both sides, far from both means each axis contributes
             nu * log(sigma_same / sigma_null) to P, so P is bounded above and below. That limit is positive on an
             axis where the null is narrower than the same-item distribution (e.g. x: column jitter), and grows
             with nu, which is why Gaussians (nu -> infinity) are unbounded there.
         a number: that common df for every pair (smaller is more robust, larger approaches Gaussians).
-        "predictive": each side's own predictive df, the pdfs exactly as conjugate-models gives them. If the null
-            has more degrees of freedom on an axis, P grows without bound (logarithmically) far along that axis.
     prior_weight, null_prior_weight: pseudo-sample weights of the same-item and null priors, both must be > 0
     line_item_weights: weight null samples by 1 / (m - 1) for a page with m line items (see
                        background_offset_distributions())
