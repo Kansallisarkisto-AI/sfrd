@@ -32,8 +32,8 @@ from scipy.stats import gaussian_kde
 BACKGROUND_LABEL = "background"
 
 # multiplier weights for the k-NN features in unary_potential()
-# x, y, w, h are relative to page size. Appearance features have roughly unit scale: HoG vectors are L2 normalized,
-# PCA features are scaled to unit total variance. Only the weight of the chosen appearance mode is used.
+# x, y, w, h are relative to page size. Appearance features have roughly unit scale: HoG vectors are block normalized,
+# PCA features are whitened and then globally rescaled to unit total variance. Only the weight of the chosen appearance mode is used.
 # y is weighted down because line item rows move vertically (the table can also start at a different height on
 # different pages). Position differences are ~0.01-0.1, so appearance weights are small.
 # Defaults were chosen on raw VRDU ad-buy form pages (tokens, default crop window, label_balance 0.5;
