@@ -14,7 +14,7 @@
 #
 # Works down to one training page with a single line item: offset spreads fall back on a prior,
 # k is capped by the number of training boxes, HoG appearance features need no fitting,
-# and PCA appearance features are skipped (with a warning) when there are too few training boxes.
+# and PCA appearance features are replaced with HoG (with a warning) when there are too few training boxes.
 
 import warnings
 
