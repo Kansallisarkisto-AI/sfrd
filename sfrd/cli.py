@@ -631,7 +631,7 @@ def process_single_image(worker_args):
             )
             for class_ids, label, polygon in annotations
         ]
-    else:
+    elif config["bspline"]["enabled"]:
         bspline = alignment_result["post_transformation"]
 
         # TRANSFORM ANNOTATION POLYGONS

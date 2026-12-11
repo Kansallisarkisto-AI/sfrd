@@ -253,7 +253,8 @@ def build_edges_and_features_parallel(
     ransac_thresh: float,
     neighbor_pairs: NeighborPairs,
     max_workers: int | None = None,
-    prefilter_k: int = 24  # 24
+    prefilter_k: int = 24,  # 24
+    excluded_pairs: set | None = None
 ):
     """
     Extracts features and computes pairwise alignment edges in parallel.
@@ -271,6 +272,8 @@ def build_edges_and_features_parallel(
         neighbor_pairs: Iterable of candidate image pairs.
         max_workers: Number of worker processes/threads.
         prefilter_k: Number of nearest neighbors retained per image.
+        excluded_pairs: Optional set of (i, j) image index pairs (i < j) that are never aligned, e.g. a page and
+            an identical copy of it among the roots. They do not count towards prefilter_k.
 
     Returns:
         tuple:
@@ -384,6 +387,9 @@ def build_edges_and_features_parallel(
                 continue
 
             a, b = sorted((i, j))
+
+            if excluded_pairs and (a, b) in excluded_pairs:
+                continue
 
             filtered_pairs.add((a, b))
             added += 1
@@ -549,6 +555,8 @@ def _align_worker(page_idx):
             post_transform = {"tps": None, "page_shape": (0,0)}
         elif config["bspline"]["enabled"]:
             post_transform = None
+        else:
+            post_transform = None
         
 
         return page_idx, (
@@ -659,7 +667,9 @@ def final_alignment_parallel(
 def align_pages(
     images_to_align: typing.List[Path],
     roots: typing.List[Path],
-    yolo_obb_dir
+    yolo_obb_dir=None,
+    excluded_pairs=None,
+    return_edges=False
 ):
     """
     Aligns pages into one or more root/template coordinate systems.
@@ -674,16 +684,35 @@ def align_pages(
     Args:
         images_to_align: Pages requiring alignment.
         roots: Root/reference page images.
-        yolo_obb_dir: YOLO OBB annotation directory.
+        yolo_obb_dir: YOLO OBB annotation directory (only used for debug output).
+        excluded_pairs: Optional iterable of (path_a, path_b) pairs of images that must not be aligned with each
+            other directly, e.g. a training page given as an image to align and the same page as a root (so that
+            the page is aligned to the other roots instead of trivially to itself). Paths are compared as strings.
+        return_edges: Also return the edges of the pairwise alignment graph (the same graph as the connected
+            components of suggest_templates()).
 
     Returns:
         tuple:
             - dict: Final alignment results indexed by image path.
             - list: Unaligned image paths.
+            - list: Only with return_edges: (path_a, path_b, inlier count) of every pairwise alignment.
+        None if no pair of images could be aligned.
     """
     all_images = roots + images_to_align
     n = len(all_images)
     n_roots = len(roots)
+
+    excluded_index_pairs = None
+    if excluded_pairs:
+        index_of = {}
+        for idx, path in enumerate(all_images):
+            index_of.setdefault(str(path), []).append(idx)
+        excluded_index_pairs = set()
+        for path_a, path_b in excluded_pairs:
+            for i in index_of.get(str(path_a), []):
+                for j in index_of.get(str(path_b), []):
+                    if i != j:
+                        excluded_index_pairs.add((min(i, j), max(i, j)))
 
     neighbor_pairs = NeighborPairs(n, n_roots)
 
@@ -697,7 +726,8 @@ def align_pages(
         config["page_alignment"]["max_alignment_dim"],
         config["ransac_graph"]["pixel_threshold"],
         neighbor_pairs,
-        prefilter_k=config["prefiltering"]["k"]
+        prefilter_k=config["prefiltering"]["k"],
+        excluded_pairs=excluded_index_pairs
     )
 
     if not edges:
@@ -797,6 +827,9 @@ def align_pages(
                                                "transformation_to_root": transformation_to_root,
                                                "post_transformation": bspline,
                                                "inlier_count": inlier_count, "mean_residual": mean_residual}
+    if return_edges:
+        graph_edges = [(all_images[i], all_images[j], int(w)) for i, j, _, _, w, _ in edges]
+        return pretty_output_dict, unaligned, graph_edges
     return pretty_output_dict, unaligned
 
 

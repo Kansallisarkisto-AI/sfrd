@@ -79,18 +79,28 @@ def ocr_boxes(ocr_page, unit="tokens"):
     return boxes
 
 
-def record_to_pages(record, field_order, unit="tokens", keep_pages_without_line_items=False):
+def record_to_pages(record, field_order, unit="tokens", keep_pages_without_line_items=False, standard_fields=()):
     """
     Label the OCR units of one VRDU record with its line item annotations, without images.
     Returns {page_idx: {"filename", "page", "boxes", "line_items"}} for pages with at least one line item
     (with keep_pages_without_line_items for every page, pages without line items then have "line_items": []).
     Fields that are not in field_order are treated as background.
+    standard_fields: names of unrepeated fields (e.g. advertiser) whose OCR units are labeled with the field name
+    instead of background. They are in no line item, so they are fields with a unary potential only (every annotated
+    occurrence of the field is labeled). Line item annotations take precedence where the two overlap.
     """
     # owner[c] = index of the line item field that OCR text character c belongs to, -1 for none
     owner = np.full(len(record["ocr"]["text"]), -1)
-    fields = []  # (label, line item index)
+    fields = []  # (label, line item index), line item index None for standard fields
     texts = {}  # page -> ground truth line items {field: text} with fields on that page
     n_items = 0
+    standard_fields = set(standard_fields)
+    for names, values in record["annotations"]:
+        if not isinstance(names, list) and names in standard_fields:
+            for _, _, segments in values:  # every candidate occurrence of the field
+                for start, end in segments:
+                    owner[start:end] = len(fields)
+                fields.append((names, None))
     for names, values in record["annotations"]:
         if not isinstance(names, list):  # unrepeated field, not a line item
             continue
@@ -118,7 +128,8 @@ def record_to_pages(record, field_order, unit="tokens", keep_pages_without_line_
             else:  # the field covering most characters of the unit
                 label, item_idx = fields[np.bincount(chars).argmax()]
                 box["label"] = label
-                items.setdefault(item_idx, []).append(box)
+                if item_idx is not None:
+                    items.setdefault(item_idx, []).append(box)
 
         if items or keep_pages_without_line_items:
             line_items = [sorted(item, key=lambda b: (field_order.index(b["label"]), b["segments"][0][0]))
