@@ -6,7 +6,6 @@ build-backend = "hatchling.build"
 name = "sfrd"
 version = "0.2.1"
 dependencies = [
-  "opencv-python-headless>=4.10",
   "opencv-contrib-python-headless>=4.10",
   "numpy>=2",
   "numba>=0.64.0",
