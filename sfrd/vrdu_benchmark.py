@@ -56,6 +56,13 @@
 # then (the toolkit reads main/dataset.jsonl, uncompressed: gunzip -k main/dataset.jsonl.gz):
 #   python -m vrdu.evaluate --base_dirpath /path/to/vrdu/ad-buy-form --extraction_path out/standard \
 #       --eval_output_path out/standard-results.tsv
+#
+# Validation set (--eval_set valid): instead of the test documents of a split, n documents sampled at random from its
+# validation documents are predicted, n = the number of test documents (at most all validation documents; seeded by
+# --valid_seed and the split name). The toolkit scores only the documents in the "test" list of the split file, so
+# <output_dir>/eval_base/ is written with main/ (a link to the dataset's main/) and few_shot-splits/ with split
+# files of the same names whose "test" list is the sampled validation documents. Evaluate with
+#   python -m vrdu.evaluate --base_dirpath out/eval_base --extraction_path out/standard ...
 
 import argparse
 import fnmatch
@@ -64,6 +71,7 @@ import json
 import multiprocessing as mp
 import os
 import pickle
+import random
 import time
 import warnings
 from pathlib import Path
@@ -847,19 +855,54 @@ def document_predictions(page_predictions, mode, standard_fields):
 # Splits
 
 
+def sample_validation(split, split_name, seed=0):
+    """
+    n documents sampled at random (without replacement) from the validation documents of a split, n = the number of
+    test documents of the split, at most all validation documents. Deterministic for a seed and split name.
+    """
+    valid = list(split["valid"])
+    n = min(len(split["test"]), len(valid))
+    return random.Random(f"{seed}-{split_name}").sample(valid, n)
+
+
+def write_eval_split(eval_base, dataset_dir, split_name, split, eval_files):
+    """
+    Evaluation base directory for the VRDU toolkit: main/ linked to the dataset's main/, and the split file with the
+    evaluated documents as its "test" list (the toolkit scores only those), training documents unchanged.
+    """
+    eval_base = Path(eval_base)
+    (eval_base / "few_shot-splits").mkdir(parents=True, exist_ok=True)
+    main = eval_base / "main"
+    if not main.exists():
+        os.symlink(os.path.abspath(Path(dataset_dir) / "main"), main)
+    used = set(eval_files)
+    derived = {"train": list(split["train"]), "valid": [f for f in split["valid"] if f not in used],
+               "test": list(eval_files)}
+    with open(eval_base / "few_shot-splits" / f"{split_name}.json", "w", encoding="utf-8") as f:
+        json.dump(derived, f)
+
+
 def run_split(split_file, dataset_dir, meta, records, args):
     split_name = Path(split_file).stem
     with open(split_file, encoding="utf-8") as f:
         split = json.load(f)
     train_files, test_files = list(split["train"]), list(split["test"])
-    print(f"=== {split_name}: {len(train_files)} training and {len(test_files)} test documents", flush=True)
+    n_test = len(test_files)
+    if args.eval_set == "valid":
+        test_files = sample_validation(split, split_name, args.valid_seed)
+        write_eval_split(Path(args.output_dir) / "eval_base", dataset_dir, split_name, split, test_files)
+        if len(test_files) < n_test:
+            print(f"  validation set has {len(test_files)} documents, fewer than the {n_test} test documents: "
+                  f"using all of them", flush=True)
+    print(f"=== {split_name}: {len(train_files)} training and {len(test_files)} {args.eval_set} documents", flush=True)
     t0 = time.time()
 
     cache_dir = Path(args.cache_dir or Path(args.output_dir) / "page_images")
     render_pages(dataset_dir, records, train_files + test_files, cache_dir, args.dpi, args.processes)
 
     work_dir = Path(args.output_dir) / "work"
-    alignment_file = work_dir / f"{split_name}-alignment.pkl"
+    alignment_file = work_dir / (f"{split_name}-alignment.pkl" if args.eval_set == "test"
+                                 else f"{split_name}-valid_SD_{args.valid_seed}-alignment.pkl")
     if args.reuse_alignment and alignment_file.exists():
         with open(alignment_file, "rb") as f:
             alignment = pickle.load(f)
@@ -894,7 +937,10 @@ def run_split(split_file, dataset_dir, meta, records, args):
     # documents
     train_set = set(train_files)
     n_test_pages = sum(len(records[f]["ocr"]["pages"]) for f in test_files)
-    diagnostics = {"split": split_name, "train_documents": len(train_files), "test_documents": len(test_files),
+    diagnostics = {"split": split_name, "eval_set": args.eval_set, "train_documents": len(train_files),
+                   "test_documents": len(test_files),
+                   **({"valid_seed": args.valid_seed, "split_test_documents": n_test,
+                       "split_valid_documents": len(split["valid"])} if args.eval_set == "valid" else {}),
                    "train_pages": sum(len(records[f]["ocr"]["pages"]) for f in train_files),
                    "train_pages_aligned_to_other_training_pages": len(alignment["train_links"]),
                    "components_with_training_pages": sum(any(k[0] in train_set for k in c)
@@ -923,7 +969,8 @@ def run_split(split_file, dataset_dir, meta, records, args):
         out_dir = Path(args.output_dir) / mode
         out_dir.mkdir(parents=True, exist_ok=True)
         payload = {"meta": {"method": f"sfrd-{mode}", "split": split_name, "unit": args.unit,
-                            "appearance": args.appearance, "standard_fields": mode,
+                            "appearance": args.appearance, "standard_fields": mode, "eval_set": args.eval_set,
+                            **({"valid_seed": args.valid_seed} if args.eval_set == "valid" else {}),
                             **({"hull_shape": args.hull_shape} if mode == "hull" else {})},
                    "results": results}
         with open(out_dir / f"{split_name}-test_predictions.json", "w", encoding="utf-8") as f:
@@ -975,10 +1022,15 @@ def main():
     parser.add_argument("--batch_size", type=int, default=400, help="pages to align per align_pages() call")
     parser.add_argument("--reuse_alignment", action="store_true", help="reuse <output_dir>/work/*-alignment.pkl")
     parser.add_argument("--unit", default="tokens", help="OCR unit: tokens | lines | paragraphs | blocks")
-    parser.add_argument("--appearance", default="hog", help="unary appearance features: hog | pca | none")
+    parser.add_argument("--appearance", default="pca", help="unary appearance features: hog | pca | none")
     parser.add_argument("--no_glue", action="store_true", help="do not glue OCR sub-tokens into words")
     parser.add_argument("--keep_small", action="store_true",
                         help="keep fitted line items with fewer fields than any training line item")
+    parser.add_argument("--eval_set", choices=("test", "valid"), default="test",
+                        help="valid: predict n random validation documents instead of the test documents, n = the "
+                             "number of test documents of the split (at most all validation documents), and write "
+                             "<output_dir>/eval_base/ to evaluate them with vrdu.evaluate --base_dirpath")
+    parser.add_argument("--valid_seed", type=int, default=0, help="seed of the validation sample")
     parser.add_argument("--fit_time_limit", type=float, default=None, help="time limit (s) of fit_model() per page")
     args = parser.parse_args()
 
