@@ -1109,7 +1109,7 @@ def main():
     cv2.setNumThreads(1)
     os.environ["OPENBLAS_NUM_THREADS"] = "1"
     os.environ["OMP_NUM_THREADS"] = "1"
-    
+
     parser = argparse.ArgumentParser(description="VRDU few-shot split predictions with SfRD alignment")
     parser.add_argument("--dataset_dir", required=True, help="VRDU dataset, e.g. vrdu/ad-buy-form "
                         "(with main/ and few_shot-splits/)")
@@ -1133,7 +1133,7 @@ def main():
     parser.add_argument("--cache_dir", default=None, help="rendered page images (default <output_dir>/page_images)")
     parser.add_argument("--dpi", type=int, default=100)
     parser.add_argument("--processes", type=int, default=2, help="workers for rendering and per-page prediction")
-    parser.add_argument("--batch_size", type=int, default=400, help="pages to align per align_pages() call")
+    parser.add_argument("--batch_size", type=int, default=1500, help="pages to align per align_pages() call")
     parser.add_argument("--reuse_alignment", action="store_true", help="reuse <output_dir>/work/*-alignment.pkl")
     parser.add_argument("--feature_cache_dir", default=None,
                         help="cached SIFT features of the page images, shared by all splits and runs "
