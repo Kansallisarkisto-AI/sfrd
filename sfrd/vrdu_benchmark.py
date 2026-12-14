@@ -1105,6 +1105,11 @@ def _init_predict_worker():
 
 
 def main():
+    # disable threading because we are using multiprocessing
+    cv2.setNumThreads(1)
+    os.environ["OPENBLAS_NUM_THREADS"] = "1"
+    os.environ["OMP_NUM_THREADS"] = "1"
+    
     parser = argparse.ArgumentParser(description="VRDU few-shot split predictions with SfRD alignment")
     parser.add_argument("--dataset_dir", required=True, help="VRDU dataset, e.g. vrdu/ad-buy-form "
                         "(with main/ and few_shot-splits/)")
