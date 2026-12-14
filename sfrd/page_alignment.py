@@ -1,3 +1,4 @@
+import hashlib
 import json
 from pathlib import Path
 import shutil
@@ -246,6 +247,65 @@ def make_gray_thumbnail(path, size):
 
     return img
 
+def _feature_cache_file(cache_dir, path, max_dim):
+    """
+    Cache file of the features of one image: keyed by the real path (so links share the cache), its size and
+    modification time, and every setting that changes the features (max_dim, SIFT and prefilter descriptor config).
+    """
+    real = os.path.realpath(str(path))
+    st = os.stat(real)
+    sift, pre = config["sift"], config["prefiltering"]
+    key = json.dumps([real, st.st_size, st.st_mtime_ns, max_dim, sift["nfeatures"], sift["contrast_threshold"],
+                      sift["edge_threshold"], sift["sigma"], pre["descriptor"],
+                      pre["pca_image_size"] if pre["descriptor"] == "pca" else pre["phash_bytes"]])
+    return Path(cache_dir) / f"{hashlib.sha1(key.encode()).hexdigest()}.npz"
+
+
+def _save_features(cache_file, sift_feats, shape, scale, descriptor):
+    """
+    Lossless compact copy of the features: OpenCV SIFT descriptors are integers 0..255 (stored as uint8), keypoint
+    values are float32/int32 in OpenCV, the PCA thumbnail is uint8 / 255 and the pHash is bits.
+    """
+    keypoints = np.array([(kp[0][0], kp[0][1], kp[1], kp[2], kp[3]) for kp in sift_feats.keypoints],
+                         dtype=np.float32).reshape(-1, 5)
+    keypoint_ints = np.array([(kp[4], kp[5]) for kp in sift_feats.keypoints], dtype=np.int64).reshape(-1, 2)
+    descriptors = sift_feats.descriptors
+    has_descriptors = descriptors is not None
+    if has_descriptors:
+        descriptors_u8 = descriptors.astype(np.uint8)
+        if not np.array_equal(descriptors_u8, descriptors):  # not integer valued (another detector): do not cache
+            return
+    else:
+        descriptors_u8 = np.zeros((0, 128), np.uint8)
+    if config["prefiltering"]["descriptor"] == "pca":
+        descriptor_u8 = np.round(descriptor * 255.0).astype(np.uint8)
+    else:
+        descriptor_u8 = np.asarray(descriptor.hash, dtype=np.uint8)
+    tmp = cache_file.with_suffix(f".{os.getpid()}.tmp.npz")
+    np.savez(tmp, keypoints=keypoints, keypoint_ints=keypoint_ints, descriptors=descriptors_u8,
+             has_descriptors=has_descriptors, shape=np.array(shape), scale=np.array(scale, dtype=np.float64),
+             descriptor=descriptor_u8)
+    os.replace(tmp, cache_file)  # atomic, so that a concurrent reader never sees a partial file
+
+
+def _load_features(cache_file):
+    """(SIFTFeaturesCopy, shape, scale, prefilter descriptor) as computed by build_edges_and_features_parallel"""
+    import imagehash
+
+    with np.load(cache_file) as data:
+        kp, kp_int = data["keypoints"], data["keypoint_ints"]
+        keypoints = [((float(a[0]), float(a[1])), float(a[2]), float(a[3]), float(a[4]), int(b[0]), int(b[1]))
+                     for a, b in zip(kp, kp_int)]
+        descriptors = data["descriptors"].astype(np.float32) if bool(data["has_descriptors"]) else None
+        shape = tuple(int(v) for v in data["shape"])
+        scale = data["scale"].item() if data["scale"].ndim == 0 else tuple(float(v) for v in data["scale"])
+        if config["prefiltering"]["descriptor"] == "pca":
+            descriptor = data["descriptor"].astype(np.float32) / 255.0
+        else:
+            descriptor = imagehash.ImageHash(data["descriptor"].astype(bool))
+    return SIFTFeaturesCopy(keypoints, descriptors), shape, scale, descriptor
+
+
 def build_edges_and_features_parallel(
     matcher_params: SIFTMatcher,
     images: typing.List[Path],
@@ -254,7 +314,9 @@ def build_edges_and_features_parallel(
     neighbor_pairs: NeighborPairs,
     max_workers: int | None = None,
     prefilter_k: int = 24,  # 24
-    excluded_pairs: set | None = None
+    excluded_pairs: set | None = None,
+    feature_cache_dir=None,
+    edge_cache: dict | None = None
 ):
     """
     Extracts features and computes pairwise alignment edges in parallel.
@@ -274,6 +336,11 @@ def build_edges_and_features_parallel(
         prefilter_k: Number of nearest neighbors retained per image.
         excluded_pairs: Optional set of (i, j) image index pairs (i < j) that are never aligned, e.g. a page and
             an identical copy of it among the roots. They do not count towards prefilter_k.
+        feature_cache_dir: Optional directory where the features of every image are cached on disk (see
+            _feature_cache_file()), so that repeated calls with the same images do not recompute them.
+        edge_cache: Optional dict kept by the caller between calls: the pairwise RANSAC result of every pair of
+            images (by real path, in the order of the call) is stored in it and reused instead of recomputed.
+            Only valid between calls with the same configuration (features are deterministic).
 
     Returns:
         tuple:
@@ -289,7 +356,16 @@ def build_edges_and_features_parallel(
     matcher = SIFTMatcher(**matcher_params)
 
     # Stage 1: feature extraction (threads, opencv will release GIL)
+    if feature_cache_dir is not None:
+        Path(feature_cache_dir).mkdir(parents=True, exist_ok=True)
+
     def compute_feat(p):
+        cache_file = _feature_cache_file(feature_cache_dir, p, max_dim) if feature_cache_dir is not None else None
+        if cache_file is not None and cache_file.exists():
+            try:
+                return _load_features(cache_file)
+            except Exception:  # a broken cache file is recomputed
+                pass
         img_small, scale = read_image_cv(p, max_dim=max_dim, return_scale=True)
 
         if config["prefiltering"]["descriptor"] == "pca":
@@ -300,6 +376,8 @@ def build_edges_and_features_parallel(
             descriptor = phash(p, config["prefiltering"]["phash_bytes"])
         ret = (SIFTFeatures(matcher, img_small),
                img_small.shape[:2], scale, descriptor)
+        if cache_file is not None:
+            _save_features(cache_file, *ret)
         return ret  # returns SIFTFeatures, shape, scale, phash_tuple
 
     print("Started feats")
@@ -314,6 +392,12 @@ def build_edges_and_features_parallel(
 
     # Stage 2: prefilter
     print("Prefiltering pairs...")
+    # excluded partners (e.g. an identical copy, always the nearest neighbor) must not use up neighbor slots
+    excluded_per_image = defaultdict(int)
+    for a, b in excluded_pairs or ():
+        excluded_per_image[a] += 1
+        excluded_per_image[b] += 1
+    n_neighbors = min(len(feats), prefilter_k + 1 + max(excluded_per_image.values(), default=0))
 
     if config["prefiltering"]["descriptor"] == "pca":
         print("Starting PCA")
@@ -335,7 +419,7 @@ def build_edges_and_features_parallel(
         X = normalize(X)
         # Nearest neighbor search on PCA representations of thumbnail images
         nn = NearestNeighbors(
-            n_neighbors=prefilter_k + 1,   # +1 because self-match included
+            n_neighbors=n_neighbors,   # +1 because self-match included, + excluded partners
             metric="euclidean",
             algorithm="ball_tree",
             n_jobs=max_workers
@@ -355,7 +439,7 @@ def build_edges_and_features_parallel(
 
         # Nearest neighbor search on phashes
         nn = NearestNeighbors(
-            n_neighbors=prefilter_k + 1,   # +1 because self-match included
+            n_neighbors=n_neighbors,   # +1 because self-match included, + excluded partners
             metric="hamming",
             algorithm="ball_tree",
             n_jobs=max_workers
@@ -406,22 +490,40 @@ def build_edges_and_features_parallel(
 
     edges = []
 
+    # Pairs are identified by the real paths of their images (in the order of this call), so that a pair is matched
+    # once even if an image appears twice (e.g. a page and a link to it), and results from earlier calls (edge_cache)
+    # are reused. RANSAC runs once per unknown key, on the first pair with that key.
+    real = [os.path.realpath(str(p)) for p in images]
+    pairs_of_key = defaultdict(list)
+    for i, j in filtered_pairs:
+        pairs_of_key[(real[i], real[j])].append((i, j))
+    known = {key: edge_cache[key] for key in pairs_of_key if edge_cache is not None and key in edge_cache}
+    todo = [pairs[0] for key, pairs in pairs_of_key.items() if key not in known]
+    print(f"{len(filtered_pairs)} pairs: {len(todo)} to match, the rest are duplicates or from the edge cache")
+
     gc.collect()
     #gc.freeze()  # try to prevent gc from clobbering forked CoW memory
 
     # Stage 3: RANSAC
-    with Pool(
-        processes=max_workers,
-        initializer=_init_worker,
-        initargs=(matcher_params, ransac_thresh),
-        #maxtasksperchild=1000,
-    ) as pool:
-        for r in tqdm(
-            pool.imap_unordered(_compute_edge_worker, filtered_pairs, chunksize=16),
-            total=len(filtered_pairs),
-        ):
-            if r is not None:
-                edges.append(r)
+    results = dict(known)  # key -> (M, inlier pairs, inlier count, inlier ratio) or None
+    if todo:
+        with Pool(
+            processes=max_workers,
+            initializer=_init_worker,
+            initargs=(matcher_params, ransac_thresh),
+            #maxtasksperchild=1000,
+        ) as pool:
+            for (i, j), r in tqdm(
+                zip(todo, pool.imap(_compute_edge_worker, todo, chunksize=16)),
+                total=len(todo),
+            ):
+                results[(real[i], real[j])] = None if r is None else r[2:]
+        if edge_cache is not None:
+            edge_cache.update({key: results[key] for key in results if key not in known})
+
+    for key, pairs in pairs_of_key.items():
+        if results[key] is not None:
+            edges.extend((i, j) + results[key] for i, j in pairs)
 
     print("Finished build_edges_and_features_parallel")
 
@@ -669,7 +771,9 @@ def align_pages(
     roots: typing.List[Path],
     yolo_obb_dir=None,
     excluded_pairs=None,
-    return_edges=False
+    return_edges=False,
+    feature_cache_dir=None,
+    edge_cache=None
 ):
     """
     Aligns pages into one or more root/template coordinate systems.
@@ -690,6 +794,9 @@ def align_pages(
             the page is aligned to the other roots instead of trivially to itself). Paths are compared as strings.
         return_edges: Also return the edges of the pairwise alignment graph (the same graph as the connected
             components of suggest_templates()).
+        feature_cache_dir: Optional directory of cached image features, shared between calls and runs.
+        edge_cache: Optional dict of pairwise RANSAC results, kept by the caller between calls with the same
+            configuration (see build_edges_and_features_parallel()).
 
     Returns:
         tuple:
@@ -727,7 +834,9 @@ def align_pages(
         config["ransac_graph"]["pixel_threshold"],
         neighbor_pairs,
         prefilter_k=config["prefiltering"]["k"],
-        excluded_pairs=excluded_index_pairs
+        excluded_pairs=excluded_index_pairs,
+        feature_cache_dir=feature_cache_dir,
+        edge_cache=edge_cache
     )
 
     if not edges:

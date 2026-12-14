@@ -65,6 +65,7 @@
 #   python -m vrdu.evaluate --base_dirpath out/eval_base --extraction_path out/standard ...
 
 import argparse
+import collections
 import fnmatch
 import gzip
 import json
@@ -80,7 +81,7 @@ import cv2
 import numpy as np
 
 from .annotations_vrdu import line_item_fields_from_meta, ocr_boxes, record_to_pages
-from .lineitems.inference import label_page
+from .lineitems.inference import PreparedTraining, label_page_prepared
 from .lineitems.potentials import BACKGROUND_LABEL
 
 MODES = ("standard", "hull", "lineitem1")
@@ -157,11 +158,16 @@ def render_pages(dataset_dir, records, filenames, cache_dir, dpi=100, processes=
     for filename in filenames:
         pages = []
         for page in records[filename]["ocr"]["pages"]:
+            if os.path.exists(image_path(cache_dir, filename, page["page_id"])):
+                continue
             dim = page["dimension"]
             boxes = [token["bbox"][1:] for token in page["tokens"]]
             pages.append((page["page_id"], dim["width"] / dim["height"], boxes))
-        tasks.append((str(Path(dataset_dir) / "main" / "pdfs" / filename), pages, dpi, str(cache_dir), filename))
-    with mp.get_context("fork").Pool(processes) as pool:
+        if pages:
+            tasks.append((str(Path(dataset_dir) / "main" / "pdfs" / filename), pages, dpi, str(cache_dir), filename))
+    if not tasks:
+        return 0
+    with mp.get_context("fork").Pool(min(processes, len(tasks))) as pool:
         return sum(pool.imap_unordered(_render_document, tasks))
 
 
@@ -214,16 +220,21 @@ class RootFrame:
             return xy
         return self._tps(self._affine(self.A_inv, xy))
 
-    def page_to_root(self, xy, iterations=8):
+    def page_to_root(self, xy, iterations=8, tolerance=0.01):
+        """Fixed point iteration on the points that have not converged (residual over tolerance pixels) only"""
         xy = np.asarray(xy, dtype=np.float64).reshape(-1, 2)
         if self.identity:
             return xy
         root = self._affine(self.A, xy)
         if self.tps is None:
             return root
+        active = np.arange(len(xy))
         for _ in range(iterations):  # solve root_to_page(root) = xy, with A as the inverse Jacobian
-            residual = xy - self.root_to_page(root)
-            root = root + residual @ self.A[:, :2].T
+            if not len(active):
+                break
+            residual = xy[active] - self.root_to_page(root[active])
+            root[active] += residual @ self.A[:, :2].T
+            active = active[np.abs(residual).max(axis=1) >= tolerance]
         return root
 
     def warp_image(self, image, root_shape, step=16):
@@ -264,8 +275,13 @@ class RootFrame:
 # Alignment of one split
 
 
-def _align(images, roots, excluded_pairs=None):
-    """align_pages() of images to roots. Returns ({image path: result}, [(path_a, path_b, inliers)] graph edges)"""
+def _align(images, roots, excluded_pairs=None, feature_cache_dir=None, edge_cache=None):
+    """
+    align_pages() of images to roots. Returns ({image path: result}, [(path_a, path_b, inliers)] graph edges)
+    feature_cache_dir, edge_cache: features cached on disk and RANSAC results cached between the calls of a split,
+    so that pages that are in several calls (every root in every batch, the components again for pooling) are not
+    processed again (see page_alignment.build_edges_and_features_parallel())
+    """
     from .config import config
     from .page_alignment import align_pages
 
@@ -274,7 +290,8 @@ def _align(images, roots, excluded_pairs=None):
     k = config["prefiltering"]["k"]
     config["prefiltering"]["k"] = max(1, min(k, len(images) + len(roots) - 2))  # NearestNeighbors needs k + 1 <= n
     try:
-        result = align_pages(list(images), list(roots), None, excluded_pairs=excluded_pairs, return_edges=True)
+        result = align_pages(list(images), list(roots), None, excluded_pairs=excluded_pairs, return_edges=True,
+                             feature_cache_dir=feature_cache_dir, edge_cache=edge_cache)
     finally:
         config["prefiltering"]["k"] = k
     return ({}, []) if result is None else (result[0], result[2])
@@ -304,7 +321,7 @@ def _batches(items, batch_size):
     return [items[i::n_batches] for i in range(n_batches)]  # interleaved, so pages of one template spread out
 
 
-def align_split(records, train_files, test_files, cache_dir, work_dir, batch_size=400):
+def align_split(records, train_files, test_files, cache_dir, work_dir, batch_size=400, feature_cache_dir=None):
     """
     Alignment of one split. The alignment graph always has both the training and the test pages (as images: the
     annotations of the test pages are never used), so that alignment paths can go through test pages.
@@ -325,7 +342,9 @@ def align_split(records, train_files, test_files, cache_dir, work_dir, batch_siz
       "pooled": {closest template key: {training key: {"result": ...}}} the other training pages of its component
                 aligned to it
     Keys are (filename, page). Results have transformation_to_root, post_transformation, inlier_count, mean_residual.
+    feature_cache_dir: directory of cached image features (None: features are computed in every call).
     """
+    edge_cache = {}  # pairwise RANSAC results, shared by all the align_pages() calls of the split
     train_keys = [(f, p["page_id"]) for f in train_files for p in records[f]["ocr"]["pages"]]
     test_keys = [(f, p["page_id"]) for f in test_files for p in records[f]["ocr"]["pages"]]
     root_paths = [image_path(cache_dir, *key) for key in train_keys]
@@ -351,7 +370,8 @@ def align_split(records, train_files, test_files, cache_dir, work_dir, batch_siz
     images = [copy_of_key[key] for key in train_keys] + [test_path_of[key] for key in test_keys]
     for batch in _batches(images, batch_size):
         excluded = [(image, own_root[image]) for image in batch if image in is_copy]
-        aligned, edges = _align(batch, root_paths, excluded_pairs=excluded)
+        aligned, edges = _align(batch, root_paths, excluded_pairs=excluded, feature_cache_dir=feature_cache_dir,
+                                edge_cache=edge_cache)
         graph_links.extend((node_of_path[str(a)], node_of_path[str(b)]) for a, b, _ in edges)
         for path, result in aligned.items():
             entry = {"root": node_of_path[str(result["root_path"])], "result": _strip_result(result)}
@@ -377,7 +397,8 @@ def align_split(records, train_files, test_files, cache_dir, work_dir, batch_siz
         for batch in _batches(images, batch_size):
             if not any(image in is_copy for image in batch):
                 continue
-            aligned, _ = _align(batch, [image_path(cache_dir, *root)])
+            aligned, _ = _align(batch, [image_path(cache_dir, *root)], feature_cache_dir=feature_cache_dir,
+                                edge_cache=edge_cache)
             for path, result in aligned.items():
                 if str(path) in is_copy:
                     pooled[root][node_of_path[str(path)]] = {"result": _strip_result(result)}
@@ -407,19 +428,54 @@ def _relabel(page, keep_labels):
     return {**page, "boxes": boxes, "line_items": [[new[id(box)] for box in item] for item in page["line_items"]]}
 
 
+class RootModel:
+    """
+    Everything the predictions of the test pages of one closest template need from its pooled training set, built
+    once: the root image shape, the template boxes and hull regions of the standard fields, and the line item models
+    (PreparedTraining) of every mode. The training images are only needed to fit the models and are not kept.
+    """
+
+    def __init__(self, training, modes, line_fields, options):
+        self.root_shape = training[0]["image"].shape
+        self.standard_pages = [{"standard_boxes": page["standard_boxes"]} for page in training]
+        self.template_boxes = template_boxes(self.standard_pages)
+        self._hull_regions = {}
+        unary_kwargs = {"appearance": options["appearance"]}
+        self.prepared = {}
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            if any(mode in modes for mode in TEMPLATE_MODES):
+                # line items trained without the standard field labels (shared by the template modes)
+                self.prepared["template"] = PreparedTraining([_relabel(page, line_fields) for page in training],
+                                                             glue=options["glue"], **unary_kwargs)
+            if "lineitem1" in modes:
+                self.prepared["lineitem1"] = PreparedTraining(training, glue=options["glue"], **unary_kwargs)
+
+    def hull_regions(self, shape):
+        if shape not in self._hull_regions:
+            self._hull_regions[shape] = hull_regions(self.standard_pages, shape)
+        return self._hull_regions[shape]
+
+
 class Annotator:
     """Builds the page annotations of one split in root frames, with caches"""
 
-    def __init__(self, records, meta, cache_dir, pooled, unit="tokens"):
-        """pooled: {closest template: {training page: {"result": alignment of the page to the template}}}"""
+    def __init__(self, records, meta, cache_dir, pooled, unit="tokens", root_cache_size=2):
+        """
+        pooled: {closest template: {training page: {"result": alignment of the page to the template}}}
+        root_cache_size: number of RootModels kept (least recently used ones are dropped). Test pages are given to
+            the workers grouped by closest template, so a small cache is enough.
+        """
         self.records = records
         self.cache_dir = cache_dir
         self.unit = unit
         self.line_fields = line_item_fields_from_meta(meta)
         self.standard_fields = standard_field_names(meta)
         self.pooled = pooled
+        self.root_cache_size = max(1, root_cache_size)
         self._labeled = {}
-        self._training_sets = {}
+        self._root_models = collections.OrderedDict()
+        self._ocr_pages = {}
 
     def image(self, key):
         img = cv2.imread(image_path(self.cache_dir, *key), cv2.IMREAD_COLOR)
@@ -454,8 +510,6 @@ class Annotator:
         component that were aligned to it (most inliers first).
         Each is a labeled page annotation with "image" and "standard_boxes" (field, relative box) in the root frame.
         """
-        if root in self._training_sets:
-            return self._training_sets[root]
         root_image = self.image(root)
         pages = []
         aligned = self.pooled.get(root, {})
@@ -468,53 +522,73 @@ class Annotator:
             else:
                 frame = RootFrame(aligned[key]["result"])
                 image = self.image(key)
-                xywh = frame.boxes_to_root([[b["x"], b["y"], b["w"], b["h"]] for b in page["boxes"]],
-                                           image.shape, root_image.shape)
+                # units and standard field boxes through the frame mapping in one call
+                xywh = frame.boxes_to_root([[b["x"], b["y"], b["w"], b["h"]] for b in page["boxes"]]
+                                           + [b for _, b in standard], image.shape, root_image.shape)
+                n = len(page["boxes"])
                 moved = {}
                 boxes = []
-                for box, (x, y, w, h) in zip(page["boxes"], xywh):
+                for box, (x, y, w, h) in zip(page["boxes"], xywh[:n]):
                     copy = {**box, "x": x, "y": y, "w": w, "h": h}
                     moved[id(box)] = copy
                     boxes.append(copy)
                 page = {**page, "boxes": boxes,
                         "line_items": [[moved[id(b)] for b in item] for item in page["line_items"]]}
-                if standard:
-                    xywh = frame.boxes_to_root([b for _, b in standard], image.shape, root_image.shape)
-                    standard = [(name, tuple(b)) for (name, _), b in zip(standard, xywh)]
+                standard = [(name, tuple(b)) for (name, _), b in zip(standard, xywh[n:])]
                 image = frame.warp_image(image, root_image.shape)
             pages.append({**page, "image": image, "standard_boxes": standard, "key": key})
-        self._training_sets[root] = pages
         return pages
 
-    def test_annotation(self, key, alignment):
+    def root_model(self, root, modes, options):
+        """RootModel of a closest template, from the least recently used cache"""
+        if root in self._root_models:
+            self._root_models.move_to_end(root)
+            return self._root_models[root]
+        while len(self._root_models) >= self.root_cache_size:
+            self._root_models.popitem(last=False)
+        model = RootModel(self.training_set(root), modes, set(self.line_fields), options)
+        self._root_models[root] = model
+        return model
+
+    def ocr_page(self, filename, page):
+        if filename not in self._ocr_pages:
+            self._ocr_pages = {filename: {p["page_id"]: p for p in self.records[filename]["ocr"]["pages"]}}
+        return self._ocr_pages[filename][page]
+
+    def test_annotation(self, key, alignment, root_shape):
         """Unlabeled OCR units of a test page in the frame of its root. Each unit keeps "orig" (its own frame)."""
         filename, page = key
-        root = alignment["root"]
-        root_image = self.image(root)
         image = self.image(key)
         frame = RootFrame(alignment["result"])
-        ocr_page = next(p for p in self.records[filename]["ocr"]["pages"] if p["page_id"] == page)
+        ocr_page = self.ocr_page(filename, page)
         boxes = ocr_boxes(ocr_page, self.unit)
-        xywh = frame.boxes_to_root([[b["x"], b["y"], b["w"], b["h"]] for b in boxes], image.shape, root_image.shape)
+        # OCR text lines, each with the indices of its units (unit start inside the line span)
+        ocr_lines = [line for line in ocr_page.get("lines", []) if line.get("segments") and line["text"].strip()]
+        # units and lines through the frame mapping in one call
+        xywh = frame.boxes_to_root([[b["x"], b["y"], b["w"], b["h"]] for b in boxes]
+                                   + [[l["bbox"][1], l["bbox"][2], l["bbox"][3] - l["bbox"][1],
+                                       l["bbox"][4] - l["bbox"][2]] for l in ocr_lines], image.shape, root_shape)
+        unit_xywh, line_xywh = xywh[:len(boxes)], xywh[len(boxes):]
         units = []
-        for box, (x, y, w, h) in zip(boxes, xywh):
+        for box, (x, y, w, h) in zip(boxes, unit_xywh):
             units.append({"x": x, "y": y, "w": w, "h": h, "text": box["text"], "segments": box["segments"],
                           "glued": box["glued"], "page": page, "orig": (box["x"], box["y"], box["w"], box["h"])})
-        # OCR text lines in the root frame, each with the indices of its units (unit start inside the line span)
-        ocr_lines = [line for line in ocr_page.get("lines", []) if line.get("segments") and line["text"].strip()]
-        line_xywh = frame.boxes_to_root([[l["bbox"][1], l["bbox"][2], l["bbox"][3] - l["bbox"][1],
-                                          l["bbox"][4] - l["bbox"][2]] for l in ocr_lines],
-                                        image.shape, root_image.shape)
-        spans = [(l["segments"][0][0], l["segments"][-1][1]) for l in ocr_lines]
+        # line of each unit by binary search over the (disjoint) line spans
         members = [[] for _ in ocr_lines]
-        for i, unit in enumerate(units):
-            start = unit["segments"][0][0] if unit["segments"] else -1
-            for k, (s, e) in enumerate(spans):
-                if s <= start < e:
-                    members[k].append(i)
-                    break
+        if ocr_lines:
+            starts = np.array([l["segments"][0][0] for l in ocr_lines])
+            ends = np.array([l["segments"][-1][1] for l in ocr_lines])
+            order = np.argsort(starts, kind="stable")
+            sorted_starts = starts[order]
+            for i, unit in enumerate(units):
+                if not unit["segments"]:
+                    continue
+                start = unit["segments"][0][0]
+                pos = np.searchsorted(sorted_starts, start, side="right") - 1
+                if pos >= 0 and start < ends[order[pos]]:
+                    members[order[pos]].append(i)
         lines = [{"x": x, "y": y, "w": w, "h": h, "units": m} for (x, y, w, h), m in zip(line_xywh, members) if m]
-        return {"image": frame.warp_image(image, root_image.shape), "boxes": units, "lines": lines}
+        return {"image": frame.warp_image(image, root_shape), "boxes": units, "lines": lines}
 
 
 # ----------------------------------------------------------------------------------------------------------------
@@ -569,7 +643,7 @@ def line_overlap_scores(lines_xyxy, x1, y1, x2, y2, threshold):
     return np.where(inter > 0, 0.5 * line_rel + 0.5 * ann_rel, 0.0)
 
 
-def overlap_standard_fields(units, lines, training_pages, threshold=0.03, clip_min_token_fraction=0.5):
+def overlap_standard_fields(units, lines, training_pages, threshold=0.03, clip_min_token_fraction=0.5, boxes=None):
     """
     Silhouette association of the SfRD CLI: every OCR text line whose overlap score with the template box of a field
     (see line_overlap_scores(), as cli.py with --association_overlap_threshold) is at least threshold belongs to the
@@ -577,6 +651,7 @@ def overlap_standard_fields(units, lines, training_pages, threshold=0.03, clip_m
     vertically). Clipping is done on OCR units: a unit of the line is kept if at least clip_min_token_fraction of its
     width lies between the sides. With several occurrences, the first with text wins.
     lines: [{"x", "y", "w", "h", "units": [unit indices]}] in the frame of the template boxes
+    boxes: template_boxes(training_pages) if already computed
     Returns {field: entity}
     """
     if not units or not lines:
@@ -585,8 +660,8 @@ def overlap_standard_fields(units, lines, training_pages, threshold=0.03, clip_m
     ub = _xyxy(units)
     width = np.maximum(ub[:, 2] - ub[:, 0], 1e-12)
     out = {}
-    for name, boxes in template_boxes(training_pages).items():
-        for x, y, w, h in boxes:
+    for name, field_boxes in (template_boxes(training_pages) if boxes is None else boxes).items():
+        for x, y, w, h in field_boxes:
             scores = line_overlap_scores(lb, x, y, x + w, y + h, threshold)
             chosen = []
             for k in np.nonzero(scores >= threshold)[0]:
@@ -660,7 +735,8 @@ def _x_intervals(geometry):
     return merged
 
 
-def hull_standard_fields(units, lines, training_pages, threshold=0.03, clip_min_token_fraction=0.5, shape="union"):
+def hull_standard_fields(units, lines, training_pages, threshold=0.03, clip_min_token_fraction=0.5, shape="union",
+                         regions=None):
     """
     As overlap_standard_fields(), with a region made from the pooled annotations of each field (see hull_regions():
     the union of the boxes or their convex hull) as the annotation region: an OCR text line belongs to the field if
@@ -668,6 +744,7 @@ def hull_standard_fields(units, lines, training_pages, threshold=0.03, clip_min_
     inside the line's horizontal band (as clip_line_to_ann_complex() is unbounded along the sides): the units of the
     line with at least clip_min_token_fraction of their width inside those intervals are kept. With several
     occurrences, the first with text wins.
+    regions: hull_regions(training_pages, shape) if already computed
     Returns {field: entity}
     """
     if not units or not lines:
@@ -676,15 +753,19 @@ def hull_standard_fields(units, lines, training_pages, threshold=0.03, clip_min_
 
     ub = _xyxy(units)
     width = np.maximum(ub[:, 2] - ub[:, 0], 1e-12)
-    line_boxes = [shapely_box(l["x"], l["y"], l["x"] + l["w"], l["y"] + l["h"]) for l in lines]
+    lb = _xyxy(lines)
+    line_boxes = [shapely_box(*b) for b in lb]
     out = {}
-    for name, hulls in hull_regions(training_pages, shape).items():
+    for name, hulls in (hull_regions(training_pages, shape) if regions is None else regions).items():
         for hull in hulls:
             if hull.is_empty or hull.area <= 0:
                 continue
-            hx1, _, hx2, _ = hull.bounds
+            hx1, hy1, hx2, hy2 = hull.bounds
+            # only lines whose box meets the bounding box of the region can meet the region
+            near = np.nonzero((lb[:, 0] <= hx2) & (lb[:, 2] >= hx1) & (lb[:, 1] <= hy2) & (lb[:, 3] >= hy1))[0]
             chosen = []
-            for line, line_box in zip(lines, line_boxes):
+            for k in near:
+                line, line_box = lines[k], line_boxes[k]
                 if not line_box.intersects(hull):
                     continue
                 score = _cli_overlap_score(line_box.intersection(hull).area, line_box.area, hull.area, threshold)
@@ -764,41 +845,61 @@ def _predict_page(key):
     """Predictions of every mode for one aligned test page"""
     ann, alignment, modes, options = _W["annotator"], _W["test_alignment"][key], _W["modes"], _W["options"]
     t0 = time.time()
-    training = ann.training_set(alignment["root"])
-    test = ann.test_annotation(key, alignment)
+    model = ann.root_model(alignment["root"], modes, options)
+    test = ann.test_annotation(key, alignment, model.root_shape)
     inliers = int(alignment["result"]["inlier_count"])
     out = {"key": key, "root": alignment["root"], "inliers": inliers, "n_units": len(test["boxes"])}
     line_fields = set(ann.line_fields)
-    unary_kwargs = {"appearance": options["appearance"]}
     fit_kwargs = {"time_limit": options["fit_time_limit"]}
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
-        if any(mode in modes for mode in TEMPLATE_MODES):
+        if "template" in model.prepared:
             # line items trained without the standard field labels (shared by the template modes), standard fields
             # from the template annotations
-            pages = [_relabel(page, line_fields) for page in training]
-            result = label_page(test, pages, glue=options["glue"], drop_small=options["drop_small"],
-                                fit_kwargs=fit_kwargs, **unary_kwargs)
+            result = label_page_prepared(test, model.prepared["template"], drop_small=options["drop_small"],
+                                         fit_kwargs=fit_kwargs)
             items = line_item_entities(result, line_fields)
             association = {"threshold": options["association_overlap_threshold"],
                            "clip_min_token_fraction": options["clip_min_token_fraction"]}
             if "standard" in modes:
-                out["standard"] = {"standard": overlap_standard_fields(test["boxes"], test["lines"], training,
-                                                                       **association),
+                out["standard"] = {"standard": overlap_standard_fields(test["boxes"], test["lines"], None,
+                                                                       boxes=model.template_boxes, **association),
                                    "line_items": items}
             if "hull" in modes:
-                out["hull"] = {"standard": hull_standard_fields(test["boxes"], test["lines"], training, **association,
-                                                                shape=options["hull_shape"]),
+                regions = model.hull_regions(options["hull_shape"])
+                out["hull"] = {"standard": hull_standard_fields(test["boxes"], test["lines"], None, **association,
+                                                                shape=options["hull_shape"], regions=regions),
                                "line_items": items}
-        if "lineitem1" in modes:
-            result = label_page(test, training, glue=options["glue"], drop_small=options["drop_small"],
-                                fit_kwargs=fit_kwargs, **unary_kwargs)
+        if "lineitem1" in model.prepared:
+            result = label_page_prepared(test, model.prepared["lineitem1"], drop_small=options["drop_small"],
+                                         fit_kwargs=fit_kwargs)
             values = length_one_field_values(result, ann.standard_fields)
             out["lineitem1"] = {"standard": {name: (score, entity_of(tokens))
                                              for name, (score, tokens) in values.items()},
                                 "line_items": line_item_entities(result, line_fields)}
     out["seconds"] = time.time() - t0
     return out
+
+
+def _predict_chunk(keys):
+    """Predictions of test pages that share a closest template (one RootModel for all of them)"""
+    return [_predict_page(key) for key in keys]
+
+
+def prediction_chunks(test_alignment, processes):
+    """
+    The aligned test pages grouped by closest template, in chunks for the workers: a template's pages are split
+    into at most `processes` chunks (so that a large template still uses every worker), largest chunks first.
+    """
+    by_root = {}
+    for key in sorted(test_alignment):
+        by_root.setdefault(test_alignment[key]["root"], []).append(key)
+    chunks = []
+    for keys in by_root.values():
+        n_chunks = min(len(keys), max(1, processes))
+        size = int(np.ceil(len(keys) / n_chunks))
+        chunks.extend(keys[i:i + size] for i in range(0, len(keys), size))
+    return sorted(chunks, key=len, reverse=True)
 
 
 # ----------------------------------------------------------------------------------------------------------------
@@ -907,32 +1008,40 @@ def run_split(split_file, dataset_dir, meta, records, args):
         with open(alignment_file, "rb") as f:
             alignment = pickle.load(f)
     else:
-        alignment = align_split(records, train_files, test_files, cache_dir, work_dir, args.batch_size)
+        feature_cache_dir = None if args.no_feature_cache else Path(args.feature_cache_dir or cache_dir / "features")
+        alignment = align_split(records, train_files, test_files, cache_dir, work_dir, args.batch_size,
+                                feature_cache_dir=feature_cache_dir)
         work_dir.mkdir(parents=True, exist_ok=True)
         with open(alignment_file, "wb") as f:
             pickle.dump(alignment, f)
     test_alignment = alignment["test"]
     t_align = time.time() - t0
 
-    annotator = Annotator(records, meta, cache_dir, alignment["pooled"], args.unit)
+    annotator = Annotator(records, meta, cache_dir, alignment["pooled"], args.unit,
+                          root_cache_size=args.root_cache_size)
     _W.update(annotator=annotator, test_alignment=test_alignment, modes=args.standard_fields,
               options={"appearance": args.appearance, "glue": not args.no_glue, "drop_small": not args.keep_small,
                        "fit_time_limit": args.fit_time_limit,
                        "association_overlap_threshold": args.association_overlap_threshold,
                        "clip_min_token_fraction": args.clip_min_token_fraction,
                        "hull_shape": args.hull_shape})
-    keys = sorted(test_alignment)
+    # pages of one closest template go to a worker together, so that its RootModel is built once per worker
+    chunks = prediction_chunks(test_alignment, args.processes)
     predictions = {}
     if args.processes > 1:
         with mp.get_context("fork").Pool(args.processes, initializer=_init_predict_worker) as pool:
-            for k, pred in enumerate(pool.imap_unordered(_predict_page, keys, chunksize=1)):
-                predictions[pred["key"]] = pred
-                if (k + 1) % 50 == 0:
-                    print(f"  predicted {k + 1}/{len(keys)} pages", flush=True)
+            done = 0
+            for chunk_predictions in pool.imap_unordered(_predict_chunk, chunks):
+                for pred in chunk_predictions:
+                    predictions[pred["key"]] = pred
+                done, before = done + len(chunk_predictions), done
+                if done // 50 > before // 50:
+                    print(f"  predicted {done}/{len(test_alignment)} pages", flush=True)
     else:
         _init_predict_worker()
-        for key in keys:
-            predictions[key] = _predict_page(key)
+        for chunk in chunks:
+            for pred in _predict_chunk(chunk):
+                predictions[pred["key"]] = pred
 
     # documents
     train_set = set(train_files)
@@ -1021,6 +1130,13 @@ def main():
     parser.add_argument("--processes", type=int, default=2, help="workers for rendering and per-page prediction")
     parser.add_argument("--batch_size", type=int, default=400, help="pages to align per align_pages() call")
     parser.add_argument("--reuse_alignment", action="store_true", help="reuse <output_dir>/work/*-alignment.pkl")
+    parser.add_argument("--feature_cache_dir", default=None,
+                        help="cached SIFT features of the page images, shared by all splits and runs "
+                             "(default <cache_dir>/features; about 1.5 MB per page)")
+    parser.add_argument("--no_feature_cache", action="store_true",
+                        help="compute the features in every align_pages() call instead of caching them on disk")
+    parser.add_argument("--root_cache_size", type=int, default=2,
+                        help="closest templates whose prepared training set (models, regions) a worker keeps")
     parser.add_argument("--unit", default="tokens", help="OCR unit: tokens | lines | paragraphs | blocks")
     parser.add_argument("--appearance", default="pca", help="unary appearance features: hog | pca | none")
     parser.add_argument("--no_glue", action="store_true", help="do not glue OCR sub-tokens into words")

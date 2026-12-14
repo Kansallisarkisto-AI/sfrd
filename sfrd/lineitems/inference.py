@@ -13,8 +13,55 @@ import numpy as np
 
 from .optimization import fit_model
 from .postprocessing import drop_small_line_items
-from .potentials import BACKGROUND_LABEL, allowed_pairs, min_line_item_fields, pairwise_potential, unary_potential
+from .potentials import (BACKGROUND_LABEL, allowed_pairs, fit_pairwise, fit_unary, min_line_item_fields,
+                         pairwise_potential, unary_potential)
 from .preprocessing import glue_test_annotation, glue_training_page
+
+
+class PreparedTraining:
+    """
+    Everything label_page() derives from the training pages alone, done once so that many test pages can be labeled
+    with the same training pages (see label_page_prepared()): the glued training pages, the fitted unary potentials
+    (on tokens for gluing and on the glued units) and the fitted pairwise potential.
+    """
+
+    def __init__(self, train_pages, glue=True, glue_min_prob=0.3, **unary_kwargs):
+        self.glue, self.glue_min_prob = glue, glue_min_prob
+        self.empty = not train_pages
+        if self.empty:
+            return
+        self.token_unary = fit_unary(train_pages, **unary_kwargs) if glue else None
+        unit_pages = [glue_training_page(page) for page in train_pages] if glue else train_pages
+        self.unit_unary = fit_unary(unit_pages, **unary_kwargs)
+        self.pairwise = fit_pairwise(unit_pages) if allowed_pairs(unit_pages) else None
+        self.min_fields = min_line_item_fields(unit_pages)
+
+
+def label_page_prepared(test_annotation, prepared, drop_small=True, fit_kwargs=None):
+    """label_page() with the training side already done (PreparedTraining), same result"""
+    fit_kwargs = fit_kwargs or {}
+    boxes = test_annotation["boxes"]
+    if not boxes or prepared.empty:
+        return {"units": [], "labels": [], "line_items": [], "U": np.zeros((0, 0)), "label_list": []}
+
+    if prepared.glue:
+        test_annotation = glue_test_annotation(test_annotation, None, min_prob=prepared.glue_min_prob,
+                                               unary=lambda annotation, _: prepared.token_unary(annotation))
+    else:
+        test_annotation = {**test_annotation,
+                           "boxes": [{**box, "tokens": box.get("tokens", [box])} for box in boxes]}
+    units = test_annotation["boxes"]
+
+    U, labels = prepared.unit_unary(test_annotation)
+    if prepared.pairwise is not None:
+        P = prepared.pairwise(test_annotation)
+        fitted, fitted_items, _ = fit_model((U, labels), P, **fit_kwargs)
+    else:
+        # no training line items: every label is a field of length 1 (or background), the optimum is the argmax
+        fitted, fitted_items = [labels[a] for a in np.argmax(U, axis=1)], []
+    if drop_small:
+        fitted, fitted_items = drop_small_line_items(fitted, fitted_items, prepared.min_fields)
+    return {"units": units, "labels": list(fitted), "line_items": fitted_items, "U": U, "label_list": labels}
 
 
 def label_page(test_annotation, train_pages, glue=True, glue_min_prob=0.3, drop_small=True, fit_kwargs=None,
@@ -27,7 +74,15 @@ def label_page(test_annotation, train_pages, glue=True, glue_min_prob=0.3, drop_
       "units": the units that were labeled (glued words if glue, each with "tokens": the test boxes it was made from)
       "labels": fitted label of every unit, "line_items": fitted line items as lists of unit indices
       "U", "label_list": the unary potential of the units and its label axis
+    To label many pages with the same training pages, prepare them once: PreparedTraining + label_page_prepared().
     """
+    if unary is unary_potential and pairwise is pairwise_potential:
+        if not test_annotation["boxes"] or not train_pages:
+            return label_page_prepared(test_annotation, PreparedTraining([]))
+        prepared = PreparedTraining(train_pages, glue=glue, glue_min_prob=glue_min_prob, **unary_kwargs)
+        return label_page_prepared(test_annotation, prepared, drop_small=drop_small, fit_kwargs=fit_kwargs)
+
+    # custom potential functions
     fit_kwargs = fit_kwargs or {}
     boxes = test_annotation["boxes"]
     if not boxes or not train_pages:

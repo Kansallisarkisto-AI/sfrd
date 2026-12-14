@@ -251,33 +251,50 @@ def pairwise_potential(test_annotation, pooled_training_annotations, min_std=0.0
 
     Returns: {(label_a, label_b): P} for each allowed pair, P of shape (n_boxes, n_boxes).
     """
+    return fit_pairwise(pooled_training_annotations, min_std=min_std, prior_std=prior_std,
+                        prior_weight=prior_weight, null_prior_weight=null_prior_weight, df=df,
+                        line_item_weights=line_item_weights)(test_annotation)
+
+
+def fit_pairwise(pooled_training_annotations, min_std=0.005, prior_std=PRIOR_OFFSET_STD, prior_weight=2,
+                 null_prior_weight=2, df="predictive", line_item_weights=True):
+    """
+    The training side of pairwise_potential() (same keyword arguments), done once: the allowed pairs and the
+    same-item and null offset distributions of every pair. Returns a function test_annotation -> potentials, the same
+    as pairwise_potential(test_annotation, pooled_training_annotations, ...).
+    """
     pairs = allowed_pairs(pooled_training_annotations)
     same = pairwise_offset_distributions(pooled_line_items(pooled_training_annotations),
                                          min_std, prior_std, prior_weight)
     null = background_offset_distributions(pooled_training_annotations, min_std, null_prior_weight, pairs=pairs,
                                            line_item_weights=line_item_weights)
-
-    boxes = test_annotation["boxes"]
-    x = np.array([box["x"] for box in boxes], dtype=float)
-    y = np.array([box["y"] for box in boxes], dtype=float)
-    dx = np.subtract.outer(x, x).T  # dx[p, q] = x[q] - x[p]
-    dy = np.subtract.outer(y, y).T  # dy[p, q] = y[q] - y[p]
-    d = np.stack([dx, dy], axis=-1)  # (n_boxes, n_boxes, 2), broadcasts against the [dx, dy] parameter arrays
-
-    potentials = {}
+    if isinstance(df, str) and df != "predictive":
+        raise ValueError(f"unknown df {df!r}, use None, a number or 'predictive'")
+    distributions = {}
     for a, b in pairs:
         same_ab, null_ab = same[(a, b)], null[(a, b)]
-        if isinstance(df, str):
-            if df != "predictive":
-                raise ValueError(f"unknown df {df!r}, use None, a number or 'predictive'")
-        else:
+        if not isinstance(df, str):
             nu = min(same_ab.nu, null_ab.nu) if df is None else df
             same_ab = StudentT(mu=same_ab.mu, sigma=same_ab.sigma, nu=nu)
             null_ab = StudentT(mu=null_ab.mu, sigma=null_ab.sigma, nu=nu)
-        P = (same_ab.dist.logpdf(d) - null_ab.dist.logpdf(d)).sum(axis=-1).astype(np.float32)
-        np.fill_diagonal(P, -np.inf)  # no edge from a box to itself
-        potentials[(a, b)] = P
-    return potentials
+        distributions[(a, b)] = (same_ab.dist, null_ab.dist)
+
+    def potential(test_annotation):
+        boxes = test_annotation["boxes"]
+        x = np.array([box["x"] for box in boxes], dtype=float)
+        y = np.array([box["y"] for box in boxes], dtype=float)
+        dx = np.subtract.outer(x, x).T  # dx[p, q] = x[q] - x[p]
+        dy = np.subtract.outer(y, y).T  # dy[p, q] = y[q] - y[p]
+        d = np.stack([dx, dy], axis=-1)  # (n_boxes, n_boxes, 2), broadcasts against the [dx, dy] parameter arrays
+        potentials = {}
+        for pair, (same_dist, null_dist) in distributions.items():
+            P = (same_dist.logpdf(d) - null_dist.logpdf(d)).sum(axis=-1).astype(np.float32)
+            np.fill_diagonal(P, -np.inf)  # no edge from a box to itself
+            potentials[pair] = P
+        return potentials
+
+    potential.pairs = pairs
+    return potential
 
 
 def box_crop(image, box, crop_box=(0.3, 0.06), size=(64, 16)):
@@ -337,72 +354,111 @@ def unary_potential(test_annotation, pooled_training_annotations, k=9, weights=N
 
     Returns: (U, labels) where U[p, a] is the log probability of box p having label labels[a], shape (n_boxes, n_labels)
     """
-    if label_balance < 0:
-        raise ValueError(f"label_balance must be >= 0, got {label_balance}")
-    weights = {**DEFAULT_KNN_WEIGHTS, **(weights or {})}
-    labels = label_list(pooled_training_annotations)
+    return fit_unary(pooled_training_annotations, k=k, weights=weights, appearance=appearance, crop_box=crop_box,
+                     crop_size=crop_size, hog_cell=hog_cell, pca_components=pca_components,
+                     min_pca_samples=min_pca_samples, smoothing=smoothing,
+                     label_balance=label_balance)(test_annotation)
 
-    # training boxes are all labeled boxes of the training pages, including background
-    train = [(ann["image"], box) for ann in pooled_training_annotations for box in ann["boxes"]]
-    test = [(test_annotation["image"], box) for box in test_annotation["boxes"]]
-    if not test:
-        return np.zeros((0, len(labels))), labels
-    train_labels = [box["label"] for _, box in train]
 
-    def geometry(boxes):
-        return np.array([[box["x"] * weights["x"], box["y"] * weights["y"],
-                          box["w"] * weights["w"], box["h"] * weights["h"]] for _, box in boxes])
+def fit_unary(pooled_training_annotations, **kwargs):
+    """
+    The training side of unary_potential() (same keyword arguments), done once: training crops, appearance features
+    (and PCA), the k-NN index and the vote weights. Returns a UnaryModel; model(test_annotation) gives the same
+    (U, labels) as unary_potential(test_annotation, pooled_training_annotations, **kwargs).
+    """
+    return UnaryModel(pooled_training_annotations, **kwargs)
 
-    train_crops = [box_crop(image, box, crop_box, crop_size) for image, box in train]
-    test_crops = [box_crop(image, box, crop_box, crop_size) for image, box in test]
 
-    if appearance == "pca" and len(train) < min_pca_samples:
-        warnings.warn(f"{len(train)} training boxes is too few for PCA (min_pca_samples={min_pca_samples}), "
-                      "using HOG features instead")
-        appearance = "hog"
+class UnaryModel:
+    """Fitted unary potential, see fit_unary()"""
 
-    if appearance == "hog":
-        train_appearance = hog_features(train_crops, crop_size, hog_cell) * weights["hog"]
-        test_appearance = hog_features(test_crops, crop_size, hog_cell) * weights["hog"]
-    elif appearance == "pca":
-        # PCA fitted on training crops, scaled so that the PCA features have unit total variance
-        train_pixels = np.array([crop.ravel() / 255.0 for crop in train_crops])
-        test_pixels = np.array([crop.ravel() / 255.0 for crop in test_crops])
-        pca = PCA(n_components=min(pca_components, len(train)), whiten=True).fit(train_pixels)
-        scale = weights["pca"] / np.sqrt(max(pca.explained_variance_.sum(), 1e-12))
-        train_appearance = pca.transform(train_pixels) * scale
-        test_appearance = pca.transform(test_pixels) * scale
-    elif appearance == "none":
-        train_appearance, test_appearance = np.zeros((len(train), 0)), np.zeros((len(test), 0))
-    else:
-        raise ValueError(f"unknown appearance mode {appearance!r}, use 'hog', 'pca' or 'none'")
+    def __init__(self, pooled_training_annotations, k=9, weights=None, appearance="pca", crop_box=(0.3, 0.06),
+                 crop_size=(64, 16), hog_cell=8, pca_components=16, min_pca_samples=32, smoothing=0.01,
+                 label_balance=0.0):
+        if label_balance < 0:
+            raise ValueError(f"label_balance must be >= 0, got {label_balance}")
+        self.weights = weights = {**DEFAULT_KNN_WEIGHTS, **(weights or {})}
+        self.labels = labels = label_list(pooled_training_annotations)
+        self.crop_box, self.crop_size, self.hog_cell, self.smoothing = crop_box, crop_size, hog_cell, smoothing
 
-    train_feats = np.hstack([geometry(train), train_appearance])
-    test_feats = np.hstack([geometry(test), test_appearance])
+        # training boxes are all labeled boxes of the training pages, including background
+        train = [(ann["image"], box) for ann in pooled_training_annotations for box in ann["boxes"]]
+        self.n_train = len(train)
+        if not train:
+            self.nn = None
+            return
+        train_labels = [box["label"] for _, box in train]
+        train_crops = [box_crop(image, box, crop_box, crop_size) for image, box in train]
 
-    # k-NN vote: every neighbour votes for its label with its inverse distance, times the class weight of its label.
-    # The vote is done here rather than in KNeighborsClassifier so that each weight is tied to its neighbour by index
-    label_index = {label: a for a, label in enumerate(labels)}
-    train_label_index = np.array([label_index[label] for label in train_labels])
-    train_weight = class_balance_weights(train_labels, labels, label_balance)[train_label_index]
+        if appearance == "pca" and len(train) < min_pca_samples:
+            warnings.warn(f"{len(train)} training boxes is too few for PCA (min_pca_samples={min_pca_samples}), "
+                          "using HOG features instead")
+            appearance = "hog"
+        self.appearance = appearance
 
-    nn = NearestNeighbors(n_neighbors=min(k, len(train))).fit(train_feats)
-    dist, neighbours = nn.kneighbors(test_feats)  # shape (n_test, n_neighbours), sorted by distance
+        if appearance == "hog":
+            train_appearance = hog_features(train_crops, crop_size, hog_cell) * weights["hog"]
+        elif appearance == "pca":
+            # PCA fitted on training crops, scaled so that the PCA features have unit total variance
+            train_pixels = np.array([crop.ravel() / 255.0 for crop in train_crops])
+            # seeded: with many crops sklearn picks the randomized SVD solver, unseeded results differ run to run
+            self.pca = PCA(n_components=min(pca_components, len(train)), whiten=True,
+                           random_state=0).fit(train_pixels)
+            self.pca_scale = weights["pca"] / np.sqrt(max(self.pca.explained_variance_.sum(), 1e-12))
+            train_appearance = self.pca.transform(train_pixels) * self.pca_scale
+        elif appearance == "none":
+            train_appearance = np.zeros((len(train), 0))
+        else:
+            raise ValueError(f"unknown appearance mode {appearance!r}, use 'hog', 'pca' or 'none'")
 
-    # inverse distance as in KNeighborsClassifier(weights="distance"): if a query has zero distance neighbours
-    # (exact matches), only they vote, with equal weight
-    with np.errstate(divide="ignore"):
-        vote = 1.0 / dist
-    exact = np.isinf(vote)
-    exact_row = exact.any(axis=1)
-    vote[exact_row] = exact[exact_row]
-    vote *= train_weight[neighbours]
+        train_feats = np.hstack([self._geometry(train), train_appearance])
 
-    # sum the votes per label, U[p, a] = sum of the votes of neighbours of box p with label labels[a]
-    U = np.zeros((len(test), len(labels)))
-    np.add.at(U, (np.arange(len(test))[:, None], train_label_index[neighbours]), vote)
-    U /= U.sum(axis=1, keepdims=True)
+        # k-NN vote: every neighbour votes for its label with its inverse distance, times the class weight of its
+        # label. The vote is done here rather than in KNeighborsClassifier so that each weight is tied to its
+        # neighbour by index
+        label_index = {label: a for a, label in enumerate(labels)}
+        self.train_label_index = np.array([label_index[label] for label in train_labels])
+        self.train_weight = class_balance_weights(train_labels, labels, label_balance)[self.train_label_index]
+        self.nn = NearestNeighbors(n_neighbors=min(k, len(train))).fit(train_feats)
 
-    # smoothing keeps labels without neighbours possible (finite log probability)
-    U = (U + smoothing) / (1 + len(labels) * smoothing)
-    return np.log(U), labels
+    def _geometry(self, boxes):
+        w = self.weights
+        return np.array([[box["x"] * w["x"], box["y"] * w["y"], box["w"] * w["w"], box["h"] * w["h"]]
+                         for _, box in boxes])
+
+    def __call__(self, test_annotation):
+        labels = self.labels
+        test = [(test_annotation["image"], box) for box in test_annotation["boxes"]]
+        if not test:
+            return np.zeros((0, len(labels))), labels
+        if self.nn is None:
+            raise ValueError("no training boxes")
+        test_crops = [box_crop(image, box, self.crop_box, self.crop_size) for image, box in test]
+        if self.appearance == "hog":
+            test_appearance = hog_features(test_crops, self.crop_size, self.hog_cell) * self.weights["hog"]
+        elif self.appearance == "pca":
+            test_pixels = np.array([crop.ravel() / 255.0 for crop in test_crops])
+            test_appearance = self.pca.transform(test_pixels) * self.pca_scale
+        else:
+            test_appearance = np.zeros((len(test), 0))
+        test_feats = np.hstack([self._geometry(test), test_appearance])
+
+        dist, neighbours = self.nn.kneighbors(test_feats)  # shape (n_test, n_neighbours), sorted by distance
+
+        # inverse distance as in KNeighborsClassifier(weights="distance"): if a query has zero distance neighbours
+        # (exact matches), only they vote, with equal weight
+        with np.errstate(divide="ignore"):
+            vote = 1.0 / dist
+        exact = np.isinf(vote)
+        exact_row = exact.any(axis=1)
+        vote[exact_row] = exact[exact_row]
+        vote *= self.train_weight[neighbours]
+
+        # sum the votes per label, U[p, a] = sum of the votes of neighbours of box p with label labels[a]
+        U = np.zeros((len(test), len(labels)))
+        np.add.at(U, (np.arange(len(test))[:, None], self.train_label_index[neighbours]), vote)
+        U /= U.sum(axis=1, keepdims=True)
+
+        # smoothing keeps labels without neighbours possible (finite log probability)
+        U = (U + self.smoothing) / (1 + len(labels) * self.smoothing)
+        return np.log(U), labels
