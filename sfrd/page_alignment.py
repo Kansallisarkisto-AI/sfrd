@@ -19,7 +19,7 @@ from .feats import SIFTMatcher, SIFTFeatures, SIFTFeaturesCopy, affine_is_valid,
                    fullscale_thinplatespline_from_landmarks
 
 from .graph import propagate_transforms_multi_source_dijkstra_numba
-from .graph import build_tracks_and_canonical
+from .graph import build_track_components, build_tracks_and_canonical, canonical_landmarks
 from .transforms import lift_affine_to_fullres
 from .annotations_yolo import transform_yolo_obb_to_pages
 from .page_similarity import phash
@@ -594,6 +594,8 @@ _final_root_index = None
 _final_s_root_small = None
 _final_n_roots = None
 _final_ransac_threshold = None
+_final_lm_canons = None  # final_alignment_all_roots(): root index -> lm_canon
+_final_T_to_roots = None  # final_alignment_all_roots(): root index -> T_to_root
 _final_min_matches = None
 
 def _align_worker(page_idx):
@@ -765,6 +767,74 @@ def final_alignment_parallel(
 
     return T_q
 
+def _align_root_page_worker(task):
+    """
+    Worker of final_alignment_all_roots(): final alignment of one page to one root, as _align_worker() does for the
+    root of final_alignment_parallel(). Returns (root index, _align_worker() result).
+    """
+    global _final_lm_canon, _final_T_to_root, _final_root_ph, _final_root_index, _final_s_root_small
+
+    root_index, page_idx = task
+    _final_lm_canon = _final_lm_canons[root_index]
+    _final_T_to_root = _final_T_to_roots[root_index]
+    _final_root_ph = _final_feats[root_index][3]
+    _final_root_index = root_index
+    _final_s_root_small = _final_feats[root_index][2]
+    return root_index, _align_worker(page_idx)
+
+
+def final_alignment_all_roots(
+    all_images,
+    feats,
+    n_roots,
+    tasks,
+    kpnode_to_lm,
+    lm_canons,
+    T_to_roots,
+    min_matches=10,
+    ransac_threshold=3.0,
+    processes=None,
+):
+    """
+    final_alignment_parallel() for several roots in one process pool.
+
+    Args:
+        tasks: (root index, page index) pairs to align.
+        kpnode_to_lm: Mapping from keypoints to landmark IDs, shared by the roots (see build_track_components()).
+        lm_canons: Mapping from root index to that root's canonical landmark coordinates.
+        T_to_roots: Mapping from root index to that root's mapping from image index to root transform.
+        Others as in final_alignment_parallel().
+
+    Returns:
+        dict: Mapping from root index to {page index: alignment result tuple}, for every root of lm_canons.
+    """
+    global _final_all_images, _final_feats, _final_kpnode_to_lm, _final_lm_canons, _final_T_to_roots
+    global _final_n_roots, _final_ransac_threshold, _final_min_matches
+
+    _final_all_images = all_images
+    _final_feats = feats
+    _final_kpnode_to_lm = kpnode_to_lm
+    _final_lm_canons = lm_canons
+    _final_T_to_roots = T_to_roots
+    _final_n_roots = n_roots
+    _final_ransac_threshold = ransac_threshold
+    _final_min_matches = min_matches
+
+    T_q = {root_index: {} for root_index in lm_canons}
+    if not tasks:
+        return T_q
+
+    with Pool(processes or psutil.cpu_count(logical=False)) as pool:
+        results = pool.imap_unordered(_align_root_page_worker, tasks, chunksize=4)
+        for root_index, result in tqdm(results, total=len(tasks), desc="Final alignment"):
+            if result is None:
+                continue
+            page_idx, value = result
+            T_q[root_index][page_idx] = value
+
+    return T_q
+
+
 # ENTRY POINT
 def align_pages(
     images_to_align: typing.List[Path],
@@ -864,37 +934,61 @@ def align_pages(
     T_q_list = []
 
     print("Starting to build tracks and canonical, final alignment")
+    # The tracks (components of keypoints over all edges) are the same for every root, so they are built once; only
+    # the landmarks (components with enough observations from the root's own pages) and their canonical positions
+    # depend on the root. Same result as build_tracks_and_canonical(strict=False) for every root.
+    kpnode_to_lm, components, image_components = build_track_components(edges)
+    min_support = config["page_alignment"]["min_support"]
+    min_matches = config["ransac_final"]["min_matches"]
+
+    component_image_counts = {}  # component -> {image: number of its keypoints in the component}
+
+    def image_counts(c):
+        if c not in component_image_counts:
+            counts = defaultdict(int)
+            for i, _ in components[c]:
+                counts[i] += 1
+            component_image_counts[c] = counts
+        return component_image_counts[c]
+
+    lm_canons, T_to_roots, tasks = {}, {}, []
     for root_idx in root_indices:
         # Keep only nodes assigned to this root
         T_root = {node: T_all[node]
                   for node, r in owner.items() if r == root_idx}
+        lm_canon = canonical_landmarks(feats, components, T_root, min_support=min_support,
+                                       image_components=image_components)
+        lm_canons[root_idx] = lm_canon
+        T_to_roots[root_idx] = T_root
 
-        # print(len(T_root))
+        # A page can only be aligned to this root if at least min_matches of its keypoints have a landmark of the
+        # root (estimate_affine_from_landmarks()) or, failing that, if it has a transform to the root (fallback):
+        # the other pages would give None, so they are not sent to the workers.
+        landmark_keypoints = defaultdict(int)
+        for c in lm_canon:
+            for i, count in image_counts(c).items():
+                landmark_keypoints[i] += count
+        tasks.extend((root_idx, page_idx) for page_idx in range(n_roots, len(all_images))
+                     if landmark_keypoints[page_idx] >= min_matches or page_idx in T_root)
 
-        # Build tracks only inside this root's owned subset
-        kpnode_to_lm, lm_canon = build_tracks_and_canonical(
-            feats, edges, T_root,
-            min_support=config["page_alignment"]["min_support"]
-        )
+    print(f"Tracks complete, starting final alignment in parallel: {len(tasks)} page and root pairs "
+          f"for {len(root_indices)} roots")
 
-        print("Tracks complete, starting final alignment in parallel")
+    final_per_root = final_alignment_all_roots(
+        all_images,
+        feats,
+        n_roots,
+        tasks,
+        kpnode_to_lm,
+        lm_canons,
+        T_to_roots,
+        min_matches=min_matches,
+        ransac_threshold=config["ransac_final"]["pixel_threshold"]
+    )
+    T_q_list = [final_per_root[root_idx] for root_idx in root_indices]  # in root order, as the merge below expects
 
-        final = final_alignment_parallel(
-            all_images,
-            feats,
-            n_roots,
-            root_idx,
-            #config["page_alignment"]["max_alignment_dim"],
-            kpnode_to_lm,
-            lm_canon,
-            T_root,
-            min_matches=config["ransac_final"]["min_matches"],
-            ransac_threshold=config["ransac_final"]["pixel_threshold"]
-        )
-
-        T_q_list.append(final)
-
-        if config["debug"]["enabled"]:
+    if config["debug"]["enabled"]:
+        for root_idx, final in zip(root_indices, T_q_list):
             with open(f'T_q_{os.path.basename(roots[root_idx]).split(".")[0]}.json', 'w') as fp:
                 json.dump(final, fp, default=lambda o: 'not serialized')
 

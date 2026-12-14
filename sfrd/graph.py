@@ -207,3 +207,65 @@ def build_tracks_and_canonical(feats, edges, T_to_root, min_support=3, strict=Fa
         lm_id += 1
 
     return kpnode_to_lm, lm_canon
+
+
+def build_track_components(edges):
+    """
+    The tracks of build_tracks_and_canonical(strict=False), which do not depend on the root: connected components of
+    keypoint nodes (image index, keypoint index) over the inlier pairs of all edges. Build them once and get the
+    landmarks of each root with canonical_landmarks().
+
+    Returns:
+        tuple:
+            node_to_component: Mapping from (image_index, keypoint_index) to component index. Used as kpnode_to_lm,
+                its component indices are the landmark identifiers of canonical_landmarks().
+            components: List of components, each a list of nodes.
+            image_components: Mapping from image index to the indices of the components with a node of the image.
+    """
+    uf = UnionFind()
+    for i, j, M_ij, inlier_pairs, w1, w2 in edges:
+        for qi, tj in inlier_pairs:
+            uf.union((i, int(qi)), (j, int(tj)))
+
+    by_root = {}
+    for node in list(uf.p.keys()):
+        by_root.setdefault(uf.find(node), []).append(node)
+    components = list(by_root.values())
+    node_to_component = {node: c for c, nodes in enumerate(components) for node in nodes}
+    image_components = {}
+    for c, nodes in enumerate(components):
+        for i in {i for i, _ in nodes}:
+            image_components.setdefault(i, []).append(c)
+    return node_to_component, components, image_components
+
+
+def canonical_landmarks(feats, components, T_to_root, min_support=3, image_components=None):
+    """
+    Landmarks of one root from build_track_components(), as build_tracks_and_canonical(strict=False) makes them:
+    a component is a landmark if it has at least min_support observations from images with T_to_root, and its
+    canonical position is the median of those observations mapped into the root.
+    image_components: from build_track_components(); with it only the components with a node of an image in
+    T_to_root are looked at (the others have no observation from T_to_root).
+
+    Returns:
+        lm_canon: Mapping from component index (landmark identifier) to canonical 2D position in root coordinates.
+            With node_to_component as kpnode_to_lm, a node of a component that is not a landmark of this root has
+            no canonical position (lm_canon.get() is None), exactly as if it had no landmark.
+    """
+    if image_components is None:
+        candidates = range(len(components))
+    else:
+        candidates = sorted({c for i in T_to_root for c in image_components.get(i, ())})
+    lm_canon = {}
+    for c in candidates:
+        nodes = components[c]
+        valid_obs = [(i, kp) for (i, kp) in nodes if i in T_to_root]
+        if len(valid_obs) < min_support:
+            continue
+        pts_root = []
+        for i, kpidx in valid_obs:
+            x, y = feats[i][0].keypoints[kpidx][0]
+            xy = np.array([[x, y]], dtype=np.float64)
+            pts_root.append(apply_affine(T_to_root[i], xy)[0])
+        lm_canon[c] = np.median(np.asarray(pts_root, dtype=np.float64), axis=0)
+    return lm_canon
