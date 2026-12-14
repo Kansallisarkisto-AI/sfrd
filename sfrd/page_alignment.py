@@ -1,5 +1,6 @@
 import hashlib
 import json
+import uuid
 from pathlib import Path
 import shutil
 import typing
@@ -281,11 +282,16 @@ def _save_features(cache_file, sift_feats, shape, scale, descriptor):
         descriptor_u8 = np.round(descriptor * 255.0).astype(np.uint8)
     else:
         descriptor_u8 = np.asarray(descriptor.hash, dtype=np.uint8)
-    tmp = cache_file.with_suffix(f".{os.getpid()}.tmp.npz")
+    # unique temporary name: several threads or processes may write the same cache file at once
+    tmp = cache_file.with_name(f"{cache_file.stem}.{os.getpid()}.{uuid.uuid4().hex}.tmp.npz")
     np.savez(tmp, keypoints=keypoints, keypoint_ints=keypoint_ints, descriptors=descriptors_u8,
              has_descriptors=has_descriptors, shape=np.array(shape), scale=np.array(scale, dtype=np.float64),
              descriptor=descriptor_u8)
-    os.replace(tmp, cache_file)  # atomic, so that a concurrent reader never sees a partial file
+    try:
+        os.replace(tmp, cache_file)  # atomic, so that a concurrent reader never sees a partial file
+    finally:
+        if tmp.exists():
+            tmp.unlink()
 
 
 def _load_features(cache_file):
@@ -380,12 +386,20 @@ def build_edges_and_features_parallel(
             _save_features(cache_file, *ret)
         return ret  # returns SIFTFeatures, shape, scale, phash_tuple
 
+    # Features are computed once per real file: the same image may be given twice (e.g. a page and a link to it),
+    # and two threads computing it at once would do the work twice. The images share the (read-only) result.
+    first_of_real = {}
+    for p in images:
+        first_of_real.setdefault(os.path.realpath(str(p)), p)
+    unique = list(first_of_real.values())
     print("Started feats")
     with ThreadPoolExecutor(max_workers=max_workers) as ex:
-        feats = list(tqdm(
-            ex.map(compute_feat, images),
-            total=len(images)
+        unique_feats = list(tqdm(
+            ex.map(compute_feat, unique),
+            total=len(unique)
         ))
+    feats_of_real = dict(zip(first_of_real, unique_feats))
+    feats = [feats_of_real[os.path.realpath(str(p))] for p in images]
     print("Feats finished")
 
     shapes = [f[1] for f in feats]
