@@ -109,7 +109,13 @@ def load_dataset(dataset_dir):
 
 
 def standard_field_names(meta):
-    return [name for name, pattern in meta.get("entity_appearance_pattern", {}).items() if pattern == "unrepeated"]
+    """
+    Unrepeated (standard) fields. As in the VRDU toolkit (benchmark_utils), a meta.json without
+    entity_appearance_pattern (e.g. registration-form) means every entity of entity_name_to_match_func is unrepeated.
+    """
+    patterns = meta.get("entity_appearance_pattern",
+                        {name: "unrepeated" for name in meta.get("entity_name_to_match_func", {})})
+    return [name for name, pattern in patterns.items() if pattern == "unrepeated"]
 
 
 def image_path(cache_dir, filename, page):
