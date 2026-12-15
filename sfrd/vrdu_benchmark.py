@@ -752,21 +752,33 @@ def drop_small_real_line_items(result, line_fields, min_fields):
     return {**result, "labels": labels, "line_items": sorted(kept + other)}
 
 
-def line_item_entities(result, line_fields):
-    """Fitted line items as lists of (field, entity), fields in OCR text order"""
+def line_item_entities(result, line_fields, scores=False):
+    """
+    Fitted line items as lists of (field, entity), fields in OCR text order.
+    scores: (field, entity, score) instead, score = the mean unary log probability of the field's label over the
+    units of the field (result["U"] of label_page_prepared()), so that copies of a field can be compared
+    """
+    index = {label: a for a, label in enumerate(result["label_list"])} if scores else None
     items = []
     for item in result["line_items"]:
         by_field = {}
         for p in item:
             label = result["labels"][p]
             if label in line_fields:
-                by_field.setdefault(label, []).extend(result["units"][p]["tokens"])
-        fields = [(label, entity_of(tokens)) for label, tokens in by_field.items()]
-        fields = [(label, e) for label, e in fields if e[0]]
+                by_field.setdefault(label, []).append(p)
+        fields = []
+        for label, units in by_field.items():
+            entity = entity_of([token for p in units for token in result["units"][p]["tokens"]])
+            if not entity[0]:
+                continue
+            if scores:
+                fields.append((label, entity, float(np.mean([result["U"][p, index[label]] for p in units]))))
+            else:
+                fields.append((label, entity))
         if fields:
             fields.sort(key=lambda f: f[1][2][0][0] if f[1][2] else 0)
             items.append(fields)
-    items.sort(key=lambda fields: (min(e[1][2] for _, e in fields), min(e[1][1] for _, e in fields)))
+    items.sort(key=lambda fields: (min(f[1][1][2] for f in fields), min(f[1][1][1] for f in fields)))
     return items
 
 
@@ -801,10 +813,12 @@ def _predict_page(key):
             result = label_page_prepared(test, model.prepared["standarditem"], drop_small=False, fit_kwargs=fit_kwargs)
             if options["drop_small"]:
                 result = drop_small_real_line_items(result, line_fields, model.line_min_fields)
-            # every fitted standard field line item gives its copy of the standard fields, one entity per occurrence
-            out["standarditem"] = {"standard": [(model.alias_field[label], entity)
-                                                for item in line_item_entities(result, set(model.alias_field))
-                                                for label, entity in item],
+            # every fitted standard field line item gives its copy of the standard fields, one entity per occurrence,
+            # with its unary score for choosing between the copies of a document (see document_predictions())
+            out["standarditem"] = {"standard": [(model.alias_field[label], entity, score)
+                                                for item in line_item_entities(result, set(model.alias_field),
+                                                                               scores=True)
+                                                for label, entity, score in item],
                                    "line_items": line_item_entities(result, line_fields)}
     out["seconds"] = time.time() - t0
     return out
@@ -857,12 +871,18 @@ def order_line_items_for_grouping(items):
     return ordered, merges
 
 
-def document_predictions(page_predictions, mode, standard_fields):
+def document_predictions(page_predictions, mode, standard_fields, standard_copy="unary"):
     """
     VRDU extraction list of one document from its page predictions (in page order).
-    Standard fields: standard mode takes the field from the best aligned page (most inliers) where it is not empty,
-    standarditem mode lists the copies of every page in page order. Line items: all pages, one after another.
+    Standard fields: standard mode takes the field from the best aligned page (most inliers) where it is not empty.
+    standarditem mode lists the copies of every page: with standard_copy="unary" ordered by decreasing unary score
+    (mean unary log probability of the field over its units; ties keep page order), so that the copy the VRDU
+    toolkit keeps (the first one of each field, benchmark_utils.remove_redundant_unrepeated_entities) is the most
+    confident one rather than the one on the earliest page; with standard_copy="first" in page order.
+    Line items: all pages, one after another.
     """
+    if standard_copy not in ("unary", "first"):
+        raise ValueError(f"standard_copy must be 'unary' or 'first', got {standard_copy!r}")
     best, copies, items = {}, [], []
     for pred in page_predictions:
         if mode not in pred:
@@ -872,9 +892,12 @@ def document_predictions(page_predictions, mode, standard_fields):
                 if name not in best or pred["inliers"] > best[name][0]:
                     best[name] = (pred["inliers"], entity)
         else:
-            copies.extend([name, entity] for name, entity in pred[mode]["standard"])
+            copies.extend(pred[mode]["standard"])  # (name, entity, score)
         items.extend(pred[mode]["line_items"])
-    extractions = [[name, best[name][1]] for name in standard_fields if name in best] + copies
+    if standard_copy == "unary":
+        copies.sort(key=lambda copy: -copy[2])  # stable: equal scores keep page order
+    extractions = [[name, best[name][1]] for name in standard_fields if name in best]
+    extractions += [[name, entity] for name, entity, _ in copies]
     ordered, merges = order_line_items_for_grouping(items)
     for item in ordered:
         extractions.extend([name, entity] for name, entity in item)
@@ -977,7 +1000,7 @@ def run_split(split_file, dataset_dir, meta, records, args):
         for filename in test_files:
             pages = [predictions[(filename, p["page_id"])] for p in records[filename]["ocr"]["pages"]
                      if (filename, p["page_id"]) in predictions]
-            results[filename], m = document_predictions(pages, mode, standard_fields)
+            results[filename], m = document_predictions(pages, mode, standard_fields, args.standard_copy)
             merges += m
         out_dir = Path(args.output_dir) / mode
         out_dir.mkdir(parents=True, exist_ok=True)
@@ -985,7 +1008,7 @@ def run_split(split_file, dataset_dir, meta, records, args):
                             "appearance": args.appearance, "standard_fields": mode, "eval_set": args.eval_set,
                             "max_pooled": args.max_pooled, "skip_penalty": args.skip_penalty,
                             "per_field_skip": not args.uniform_skip_penalty,
-                            "skip_prior_weight": args.skip_prior_weight},
+                            "skip_prior_weight": args.skip_prior_weight, "standard_copy": args.standard_copy},
                    "results": results}
         with open(out_dir / f"{split_name}-{args.eval_set}_predictions.json", "w", encoding="utf-8") as f:
             json.dump(payload, f)
@@ -1064,6 +1087,10 @@ def main():
     parser.add_argument("--uniform_skip_penalty", action="store_true",
                         help="the same --skip_penalty for every field, instead of scaling it per field by the fraction "
                              "of training line items that have the field (lineitems.potentials.field_skip_penalties)")
+    parser.add_argument("--standard_copy", choices=("unary", "first"), default="unary",
+                        help="standarditem mode: which copy of a standard field the toolkit gets first when several "
+                             "pages (or line items) have one: the one with the highest mean unary log probability "
+                             "(unary) or the one on the earliest page (first, the previous behaviour)")
     parser.add_argument("--skip_prior_weight", type=float, default=1.0,
                         help="pseudo-line items with the field that smooth the per field skip penalty towards the "
                              "full --skip_penalty (0 = raw training fractions)")
