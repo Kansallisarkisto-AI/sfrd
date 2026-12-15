@@ -16,7 +16,7 @@
 #      the frame of R: their images, labeled OCR units, line items and standard field boxes.
 #   3. Line items: the line item code (sfrd.lineitems, see sfrd/lineitems/inference.py) labels the OCR units of the test
 #      page and links them into line items, trained on the pooled training set of R.
-#   4. Standard (unrepeated) fields, three modes:
+#   4. Standard (unrepeated) fields, two modes:
 #      "standard":  the template is applied mechanically, with the association of the SfRD CLI (cli.py,
 #                   --association_overlap_threshold). The template box of a field is its annotated box on the first
 #                   page of the training set that has the field (R itself first, then the pooled pages). An OCR text
@@ -25,23 +25,25 @@
 #                   least the threshold, and it is then clipped between the left and right sides of the box
 #                   (cli_helpers.clip_line_to_ann_complex, unbounded vertically), here at OCR unit level: the units of
 #                   the line with at least clip_min_token_fraction of their width between the sides.
-#      "hull":      as "standard", but the region of a field is made from its pooled annotations: the template box
-#                   together with the annotated boxes of the field on all the pooled training pages (in the frame of
-#                   R), so that it covers the content area seen on every page of the template, not only on one.
-#                   --hull_shape union (default): the union of the boxes; convex: their convex hull.
-#                   A field with several occurrences per page (e.g. property) gets one hull per occurrence of the
-#                   template page, each pooled box going to the hull of its nearest template occurrence (box centers).
-#                   OCR lines are associated with the region by the same overlap score (intersection with the region
-#                   polygon), and clipped to the horizontal extent of the region at the height of the line (the
-#                   x intervals of the region inside the line's horizontal band, several for a union with separate
-#                   parts), at OCR unit level as in "standard".
-#      "lineitem1": the standard fields are treated as line items of length 1. Their OCR units are labeled with the
-#                   field on the pooled training pages, and fit_model() gives a unit the field on its unary potential
-#                   alone (a field of length 1 has no pairwise potential). VRDU annotates only the written content of
-#                   a field on each page, not the maximum writable area of the template, so the box of one template
-#                   page does not cover longer content on other pages; labeling units does not have that limit.
-#                   A field's value is the run of consecutive units with that label with the highest sum of unary
-#                   probabilities, on any page of the document.
+#      "standarditem": all the standard fields of a training page form one line item (see
+#                   with_standard_item()): their OCR units are labeled with the field on the pooled training pages
+#                   and put into one extra line item per page, in the order of the standard fields in meta.json, so
+#                   the line item model learns the offsets between the standard fields (pairwise potentials) as it
+#                   does for the fields of a real line item. fit_model() then links the standard field units of the
+#                   test page into such a line item. VRDU annotates only the written content of a field on each page,
+#                   not the maximum writable area of the template, so the box of one template page does not cover
+#                   longer content on other pages; labeling units does not have that limit.
+#                   A field annotated more than once on a page (e.g. property) gets an alias label for each further
+#                   occurrence on the page (in annotation order: "property", then "property@2", ...), so the
+#                   occurrences are separate fields of the line item for the optimization model, each with its own
+#                   offsets and its own entity. The aliases are mapped back to their field with a lookup table
+#                   (RootModel.alias_field), not by parsing the label.
+#                   The fields are read from every fitted standard field line item as the fields of a real line
+#                   item are, so every page (and every standard field line item) gives its own copy, in page order,
+#                   as VRDU annotates an unrepeated field on every page where it appears. The VRDU toolkit keeps the
+#                   first copy of an unrepeated field (benchmark_utils.remove_redundant_unrepeated_entities).
+#                   Small line item dropping (--keep_small) only applies to the real line items, with their own
+#                   minimum number of fields.
 #   5. The predictions are written in the format of the VRDU evaluation toolkit
 #      (vrdu.evaluate --extraction_path): <output_dir>/<mode>/<split name>-<eval set>_predictions.json with
 #      {"meta": {...}, "results": {filename: [[entity_name, [text, [page, x1, y1, x2, y2], [[start, end], ...]]], ...]}}
@@ -52,7 +54,7 @@
 #
 # Usage:
 #   python -m sfrd.vrdu_benchmark --dataset_dir /path/to/vrdu/ad-buy-form --output_dir out \
-#       [--splits 'DeepForm-kno_template-*'] [--standard_fields standard lineitem1] [--processes 2]
+#       [--splits 'DeepForm-kno_template-*'] [--standard_fields standard standarditem] [--processes 2]
 # then (the toolkit reads main/dataset.jsonl, uncompressed: gunzip -k main/dataset.jsonl.gz):
 #   python -m vrdu.evaluate --base_dirpath /path/to/vrdu/ad-buy-form --extraction_path out/standard \
 #       --eval_output_path out/standard-results.tsv
@@ -82,10 +84,10 @@ import numpy as np
 
 from .annotations_vrdu import line_item_fields_from_meta, ocr_boxes, record_to_pages
 from .lineitems.inference import PreparedTraining, label_page_prepared
-from .lineitems.potentials import BACKGROUND_LABEL
+from .lineitems.postprocessing import drop_small_line_items
+from .lineitems.potentials import BACKGROUND_LABEL, min_line_item_fields
 
-MODES = ("standard", "hull", "lineitem1")
-TEMPLATE_MODES = ("standard", "hull")  # modes that associate OCR lines with regions from the template annotations
+MODES = ("standard", "standarditem")
 
 
 # ----------------------------------------------------------------------------------------------------------------
@@ -434,39 +436,74 @@ def _relabel(page, keep_labels):
     return {**page, "boxes": boxes, "line_items": [[new[id(box)] for box in item] for item in page["line_items"]]}
 
 
+def _start(box):
+    return box["segments"][0][0] if box["segments"] else 0
+
+
+def occurrence_alias(field, k):
+    """Label of the k-th occurrence (from 0) of a standard field on a page: the field itself, then aliases"""
+    return field if k == 0 else f"{field}@{k + 1}"
+
+
+def with_standard_item(page, standard_fields, alias_field):
+    """
+    Copy of a labeled page with one more line item made of all its standard field units (labels in standard_fields,
+    see annotations_vrdu.record_to_pages(standard_fields=...)). The units of the k-th occurrence of a field on the
+    page (box["occurrence"], see Annotator.labeled_page(), ranked in the order of the annotation) are relabeled
+    occurrence_alias(field, k), so that several occurrences of a field are separate fields of the line item.
+    alias_field: {label: field} lookup table, updated with every label used.
+    Canonical order: by the position of the field in standard_fields, then occurrence, then OCR text order.
+    A page without standard field units is returned unchanged.
+    """
+    order = {name: k for k, name in enumerate(standard_fields)}
+    boxes = [box for box in page["boxes"] if box["label"] in order]
+    if not boxes:
+        return page
+    # rank of every occurrence of a field on the page, in the order of the annotation
+    on_page = {}
+    for box in boxes:
+        on_page.setdefault(box["label"], set()).add(box["occurrence"])
+    rank = {id(box): sorted(on_page[box["label"]]).index(box["occurrence"]) for box in boxes}
+    relabeled = {id(box): {**box, "label": occurrence_alias(box["label"], rank[id(box)])} for box in boxes}
+    for box in boxes:
+        alias_field[relabeled[id(box)]["label"]] = box["label"]
+    item = [relabeled[id(box)] for box in sorted(boxes, key=lambda b: (order[b["label"]], rank[id(b)], _start(b)))]
+    new_boxes = [relabeled.get(id(box), box) for box in page["boxes"]]
+    line_items = [[relabeled.get(id(box), box) for box in old] for old in page["line_items"]]
+    return {**page, "boxes": new_boxes, "line_items": line_items + [item]}
+
+
 class RootModel:
     """
     Everything the predictions of the test pages of one closest template need from its pooled training set, built
-    once: the root image shape, the template boxes and hull regions of the standard fields, and the line item models
+    once: the root image shape, the template boxes of the standard fields, and the line item models
     (PreparedTraining) of every mode. The training images are only needed to fit the models and are not kept.
     """
 
-    def __init__(self, training, modes, line_fields, options):
+    def __init__(self, training, modes, line_fields, standard_fields, options):
         self.root_shape = training[0]["image"].shape
-        self.standard_pages = [{"standard_boxes": page["standard_boxes"]} for page in training]
-        self.template_boxes = template_boxes(self.standard_pages)
+        self.template_boxes = template_boxes([{"standard_boxes": page["standard_boxes"]} for page in training])
         # Only the first max_pooled templates are pooled (training is ordered from most to least inliers, the closest
-        # template first) for the line items of every mode, the hull regions and the lineitem1 standard fields.
+        # template first) for the line items of every mode and the standarditem standard fields.
         # The standard mode template boxes still come from the first page of the whole pool that has the field.
         max_pooled = options.get("max_pooled")
         pooled = training[:max_pooled] if max_pooled else training
-        self.hull_pages = self.standard_pages[:len(pooled)]
-        self._hull_regions = {}
+        # smallest number of fields of a real training line item, for dropping small fitted line items in the
+        # standarditem mode (the standard field line items are not counted)
+        self.line_min_fields = min_line_item_fields(pooled)
         unary_kwargs = {"appearance": options["appearance"]}
         self.prepared = {}
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
-            if any(mode in modes for mode in TEMPLATE_MODES):
-                # line items trained without the standard field labels (shared by the template modes)
-                self.prepared["template"] = PreparedTraining([_relabel(page, line_fields) for page in pooled],
+            if "standard" in modes:
+                # line items trained without the standard field labels
+                self.prepared["standard"] = PreparedTraining([_relabel(page, line_fields) for page in pooled],
                                                              glue=options["glue"], **unary_kwargs)
-            if "lineitem1" in modes:
-                self.prepared["lineitem1"] = PreparedTraining(pooled, glue=options["glue"], **unary_kwargs)
-
-    def hull_regions(self, shape):
-        if shape not in self._hull_regions:
-            self._hull_regions[shape] = hull_regions(self.hull_pages, shape)
-        return self._hull_regions[shape]
+            if "standarditem" in modes:
+                self.alias_field = {}  # standard field label or alias -> field
+                self.prepared["standarditem"] = PreparedTraining(
+                    [with_standard_item(page, standard_fields, self.alias_field) for page in pooled],
+                    glue=options["glue"], **unary_kwargs)
 
 
 class Annotator:
@@ -499,9 +536,21 @@ class Annotator:
         """Labeled OCR units of a training page (line item fields and standard fields), in its own frame"""
         filename, page = key
         if filename not in self._labeled:
-            self._labeled[filename] = record_to_pages(self.records[filename], self.line_fields, self.unit,
-                                                      keep_pages_without_line_items=True,
-                                                      standard_fields=self.standard_fields)
+            pages = record_to_pages(self.records[filename], self.line_fields, self.unit,
+                                    keep_pages_without_line_items=True, standard_fields=self.standard_fields)
+            # standard field units: "occurrence" = the index of the annotated occurrence of the field that they
+            # overlap (in the record's list of occurrences of the field), for with_standard_item()
+            spans = {}
+            for names, values in self.records[filename]["annotations"]:
+                if not isinstance(names, list) and names in self.standard_fields:
+                    spans[names] = [segments for _, _, segments in values]
+            for labeled in pages.values():
+                for box in labeled["boxes"]:
+                    if box["label"] in spans:
+                        box["occurrence"] = next(
+                            (k for k, segments in enumerate(spans[box["label"]])
+                             if any(s < e2 and s2 < e for s, e in segments for s2, e2 in box["segments"])), -1)
+            self._labeled[filename] = pages
         return self._labeled[filename][page]
 
     def standard_boxes(self, key):
@@ -558,7 +607,7 @@ class Annotator:
             return self._root_models[root]
         while len(self._root_models) >= self.root_cache_size:
             self._root_models.popitem(last=False)
-        model = RootModel(self.training_set(root), modes, set(self.line_fields), options)
+        model = RootModel(self.training_set(root), modes, set(self.line_fields), self.standard_fields, options)
         self._root_models[root] = model
         return model
 
@@ -689,146 +738,16 @@ def overlap_standard_fields(units, lines, training_pages, threshold=0.03, clip_m
     return out
 
 
-def _cli_overlap_score(inter, line_area, ann_area, threshold):
-    """cli_helpers.line_overlap_score() from areas: 0.5 * inter / line + 0.5 * inter / annotation, parts < threshold -> 0"""
-    if inter <= 0 or line_area <= 0 or ann_area <= 0:
-        return 0.0
-    line_rel, ann_rel = inter / line_area, inter / ann_area
-    line_rel = 0.0 if line_rel < threshold else line_rel
-    ann_rel = 0.0 if ann_rel < threshold else ann_rel
-    return 0.5 * line_rel + 0.5 * ann_rel
-
-
-HULL_SHAPES = ("union", "convex")
-
-
-def hull_regions(training_pages, shape="union"):
+def drop_small_real_line_items(result, line_fields, min_fields):
     """
-    {field: [region (shapely geometry), ...]} for the standard fields in the root frame, one region per occurrence
-    of the field on its template page (see template_boxes()). Every annotated box of the field on every pooled
-    training page (the template page included) goes to the region of the nearest template occurrence (box centers).
-    shape: "union" of the boxes of a region, or their "convex" hull.
+    drop_small_line_items() of the fitted line items with real line item fields only, with min_fields from the real
+    training line items: the standard field line items are kept whatever their size. Returns a new result.
     """
-    from shapely.geometry import MultiPoint, box as shapely_box
-    from shapely.ops import unary_union
-
-    if shape not in HULL_SHAPES:
-        raise ValueError(f"shape must be one of {HULL_SHAPES}, not {shape!r}")
-    templates = template_boxes(training_pages)
-    centers = {name: np.array([[x + w / 2, y + h / 2] for x, y, w, h in boxes]) for name, boxes in templates.items()}
-    groups = {name: [[] for _ in boxes] for name, boxes in templates.items()}
-    for page in training_pages:
-        for name, (x, y, w, h) in page["standard_boxes"]:
-            if name not in templates:
-                continue
-            k = int(np.argmin(np.linalg.norm(centers[name] - [x + w / 2, y + h / 2], axis=1)))
-            groups[name][k].append((x, y, x + w, y + h))
-    regions = {}
-    for name, group_boxes in groups.items():
-        regions[name] = []
-        for boxes in group_boxes:
-            if shape == "union":
-                regions[name].append(unary_union([shapely_box(*b) for b in boxes]))
-            else:
-                corners = [(x, y) for x1, y1, x2, y2 in boxes for x, y in ((x1, y1), (x2, y1), (x2, y2), (x1, y2))]
-                regions[name].append(MultiPoint(corners).convex_hull)
-    return regions
-
-
-def _x_intervals(geometry):
-    """Merged x intervals [(x1, x2), ...] of the parts of a shapely geometry"""
-    parts = sorted(g.bounds[::2] for g in getattr(geometry, "geoms", [geometry]) if not g.is_empty)
-    merged = []
-    for x1, x2 in parts:
-        if merged and x1 <= merged[-1][1]:
-            merged[-1] = (merged[-1][0], max(merged[-1][1], x2))
-        else:
-            merged.append((x1, x2))
-    return merged
-
-
-def hull_standard_fields(units, lines, training_pages, threshold=0.03, clip_min_token_fraction=0.5, shape="union",
-                         regions=None):
-    """
-    As overlap_standard_fields(), with a region made from the pooled annotations of each field (see hull_regions():
-    the union of the boxes or their convex hull) as the annotation region: an OCR text line belongs to the field if
-    its overlap score with the region is at least threshold, and it is clipped to the x intervals of the region
-    inside the line's horizontal band (as clip_line_to_ann_complex() is unbounded along the sides): the units of the
-    line with at least clip_min_token_fraction of their width inside those intervals are kept. With several
-    occurrences, the first with text wins.
-    regions: hull_regions(training_pages, shape) if already computed
-    Returns {field: entity}
-    """
-    if not units or not lines:
-        return {}
-    from shapely.geometry import box as shapely_box
-
-    ub = _xyxy(units)
-    width = np.maximum(ub[:, 2] - ub[:, 0], 1e-12)
-    lb = _xyxy(lines)
-    line_boxes = [shapely_box(*b) for b in lb]
-    out = {}
-    for name, hulls in (hull_regions(training_pages, shape) if regions is None else regions).items():
-        for hull in hulls:
-            if hull.is_empty or hull.area <= 0:
-                continue
-            hx1, hy1, hx2, hy2 = hull.bounds
-            # only lines whose box meets the bounding box of the region can meet the region
-            near = np.nonzero((lb[:, 0] <= hx2) & (lb[:, 2] >= hx1) & (lb[:, 1] <= hy2) & (lb[:, 3] >= hy1))[0]
-            chosen = []
-            for k in near:
-                line, line_box = lines[k], line_boxes[k]
-                if not line_box.intersects(hull):
-                    continue
-                score = _cli_overlap_score(line_box.intersection(hull).area, line_box.area, hull.area, threshold)
-                if score < threshold:
-                    continue
-                band = hull.intersection(shapely_box(hx1 - 1.0, line["y"], hx2 + 1.0, line["y"] + line["h"]))
-                if band.is_empty:
-                    continue
-                intervals = _x_intervals(band)
-                for i in line["units"]:
-                    between = sum(max(0.0, min(ub[i, 2], bx2) - max(ub[i, 0], bx1)) for bx1, bx2 in intervals)
-                    if between / width[i] >= clip_min_token_fraction:
-                        chosen.append(i)
-            if chosen:
-                entity = entity_of([units[i] for i in sorted(set(chosen))])
-                if entity[0]:
-                    out[name] = entity
-                    break
-    return out
-
-
-def length_one_field_values(result, fields, max_gap=0):
-    """
-    Fields of length 1 from the labeling: for every field, the run of units with that label (consecutive in OCR
-    order, allowing max_gap other units in between) with the highest sum of unary probabilities.
-    Returns {field: (score, tokens)}
-    """
-    labels, units, U, label_list = result["labels"], result["units"], result["U"], result["label_list"]
-    out = {}
-    for name in fields:
-        if name not in label_list:
-            continue
-        a = label_list.index(name)
-        idx = [p for p, label in enumerate(labels) if label == name]
-        runs, current = [], []
-        for p in idx:
-            if current and p - current[-1] > max_gap + 1:
-                runs.append(current)
-                current = []
-            current.append(p)
-        if current:
-            runs.append(current)
-        best = None
-        for run in runs:
-            score = float(np.exp(U[run, a]).sum())
-            tokens = [t for p in run for t in units[p]["tokens"]]
-            if best is None or score > best[0]:
-                best = (score, tokens)
-        if best is not None:
-            out[name] = best
-    return out
+    labels = result["labels"]
+    real = [item for item in result["line_items"] if any(labels[p] in line_fields for p in item)]
+    other = [item for item in result["line_items"] if not any(labels[p] in line_fields for p in item)]
+    labels, kept = drop_small_line_items(labels, real, min_fields)
+    return {**result, "labels": labels, "line_items": sorted(kept + other)}
 
 
 def line_item_entities(result, line_fields):
@@ -865,30 +784,26 @@ def _predict_page(key):
     fit_kwargs = {"time_limit": options["fit_time_limit"]}
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
-        if "template" in model.prepared:
-            # line items trained without the standard field labels (shared by the template modes), standard fields
-            # from the template annotations
-            result = label_page_prepared(test, model.prepared["template"], drop_small=options["drop_small"],
+        if "standard" in model.prepared:
+            # line items trained without the standard field labels, standard fields from the template annotations
+            result = label_page_prepared(test, model.prepared["standard"], drop_small=options["drop_small"],
                                          fit_kwargs=fit_kwargs)
-            items = line_item_entities(result, line_fields)
-            association = {"threshold": options["association_overlap_threshold"],
-                           "clip_min_token_fraction": options["clip_min_token_fraction"]}
-            if "standard" in modes:
-                out["standard"] = {"standard": overlap_standard_fields(test["boxes"], test["lines"], None,
-                                                                       boxes=model.template_boxes, **association),
-                                   "line_items": items}
-            if "hull" in modes:
-                regions = model.hull_regions(options["hull_shape"])
-                out["hull"] = {"standard": hull_standard_fields(test["boxes"], test["lines"], None, **association,
-                                                                shape=options["hull_shape"], regions=regions),
-                               "line_items": items}
-        if "lineitem1" in model.prepared:
-            result = label_page_prepared(test, model.prepared["lineitem1"], drop_small=options["drop_small"],
-                                         fit_kwargs=fit_kwargs)
-            values = length_one_field_values(result, ann.standard_fields)
-            out["lineitem1"] = {"standard": {name: (score, entity_of(tokens))
-                                             for name, (score, tokens) in values.items()},
-                                "line_items": line_item_entities(result, line_fields)}
+            out["standard"] = {"standard": overlap_standard_fields(
+                                   test["boxes"], test["lines"], None, boxes=model.template_boxes,
+                                   threshold=options["association_overlap_threshold"],
+                                   clip_min_token_fraction=options["clip_min_token_fraction"]),
+                               "line_items": line_item_entities(result, line_fields)}
+        if "standarditem" in model.prepared:
+            # the standard fields of each training page as one line item; small line items are dropped among the
+            # real line items only
+            result = label_page_prepared(test, model.prepared["standarditem"], drop_small=False, fit_kwargs=fit_kwargs)
+            if options["drop_small"]:
+                result = drop_small_real_line_items(result, line_fields, model.line_min_fields)
+            # every fitted standard field line item gives its copy of the standard fields, one entity per occurrence
+            out["standarditem"] = {"standard": [(model.alias_field[label], entity)
+                                                for item in line_item_entities(result, set(model.alias_field))
+                                                for label, entity in item],
+                                   "line_items": line_item_entities(result, line_fields)}
     out["seconds"] = time.time() - t0
     return out
 
@@ -943,21 +858,21 @@ def order_line_items_for_grouping(items):
 def document_predictions(page_predictions, mode, standard_fields):
     """
     VRDU extraction list of one document from its page predictions (in page order).
-    Standard fields: standard and hull modes take the field from the best aligned page (most inliers) where it is
-    not empty,
-    lineitem1 mode from the page with the highest score. Line items: all pages, one after another.
+    Standard fields: standard mode takes the field from the best aligned page (most inliers) where it is not empty,
+    standarditem mode lists the copies of every page in page order. Line items: all pages, one after another.
     """
-    best = {}
-    items = []
+    best, copies, items = {}, [], []
     for pred in page_predictions:
         if mode not in pred:
             continue
-        for name, value in pred[mode]["standard"].items():
-            score, entity = (pred["inliers"], value) if mode in TEMPLATE_MODES else value
-            if name not in best or score > best[name][0]:
-                best[name] = (score, entity)
+        if mode == "standard":
+            for name, entity in pred[mode]["standard"].items():
+                if name not in best or pred["inliers"] > best[name][0]:
+                    best[name] = (pred["inliers"], entity)
+        else:
+            copies.extend([name, entity] for name, entity in pred[mode]["standard"])
         items.extend(pred[mode]["line_items"])
-    extractions = [[name, best[name][1]] for name in standard_fields if name in best]
+    extractions = [[name, best[name][1]] for name in standard_fields if name in best] + copies
     ordered, merges = order_line_items_for_grouping(items)
     for item in ordered:
         extractions.extend([name, entity] for name, entity in item)
@@ -1011,7 +926,6 @@ def run_split(split_file, dataset_dir, meta, records, args):
                        "fit_time_limit": args.fit_time_limit,
                        "association_overlap_threshold": args.association_overlap_threshold,
                        "clip_min_token_fraction": args.clip_min_token_fraction,
-                       "hull_shape": args.hull_shape,
                        "max_pooled": args.max_pooled})
     # pages of one closest template go to a worker together, so that its RootModel is built once per worker
     chunks = prediction_chunks(test_alignment, args.processes)
@@ -1065,7 +979,6 @@ def run_split(split_file, dataset_dir, meta, records, args):
         out_dir.mkdir(parents=True, exist_ok=True)
         payload = {"meta": {"method": f"sfrd-{mode}", "split": split_name, "unit": args.unit,
                             "appearance": args.appearance, "standard_fields": mode, "eval_set": args.eval_set,
-                            **({"hull_shape": args.hull_shape} if mode == "hull" else {}),
                             "max_pooled": args.max_pooled},
                    "results": results}
         with open(out_dir / f"{split_name}-{args.eval_set}_predictions.json", "w", encoding="utf-8") as f:
@@ -1105,17 +1018,14 @@ def main():
                         help="split names or glob patterns (without .json), e.g. 'DeepForm-kno_template-*'")
     parser.add_argument("--standard_fields", nargs="+", choices=MODES, default=list(MODES),
                         help="standard: OCR lines associated with the template box of the closest template by "
-                             "overlap score and clipped to its sides (as the SfRD CLI); hull: the same with a region "
-                             "made from the field's pooled annotations (see --hull_shape); lineitem1: label standard "
-                             "fields as line items of length 1 (unary potential only). One output directory per mode")
+                             "overlap score and clipped to its sides (as the SfRD CLI); standarditem: the standard fields of "
+                             "each training page form one line item, and the line item model labels and links them "
+                             "on the test page. One output directory per mode")
     parser.add_argument("--association_overlap_threshold", type=float, default=0.03,
-                        help="standard and hull modes: min overlap score of an OCR line and a template box or hull "
+                        help="standard mode: min overlap score of an OCR line and a template box "
                              "(as in the SfRD CLI)")
-    parser.add_argument("--hull_shape", choices=HULL_SHAPES, default="union",
-                        help="hull mode: region of the pooled annotation boxes of a field, their union (default) or "
-                             "their convex hull")
     parser.add_argument("--clip_min_token_fraction", type=float, default=0.5,
-                        help="standard and hull modes: min fraction of a unit's width between the box (hull) sides to keep it")
+                        help="standard mode: min fraction of a unit's width between the box sides to keep it")
     parser.add_argument("--config", default="", help="SfRD alignment config TOML (overrides the defaults)")
     parser.add_argument("--cache_dir", default=None, help="rendered page images (default <output_dir>/page_images)")
     parser.add_argument("--dpi", type=int, default=100)
@@ -1129,8 +1039,8 @@ def main():
                         help="compute the features in every align_pages() call instead of caching them on disk")
     parser.add_argument("--max_pooled", type=int, default=None,
                         help="pool only the N templates with the most inliers (the closest template counts as one, "
-                             "1 = only the closest template) for the line items of every mode, the hull regions and "
-                             "the lineitem1 standard fields; default all of the component")
+                             "1 = only the closest template) for the line items of every mode and "
+                             "the standarditem standard fields; default all of the component")
     parser.add_argument("--root_cache_size", type=int, default=2,
                         help="closest templates whose prepared training set (models, regions) a worker keeps")
     parser.add_argument("--unit", default="tokens", help="OCR unit: tokens | lines | paragraphs | blocks")
