@@ -38,7 +38,7 @@ BACKGROUND_LABEL = "background"
 # different pages). Position differences are ~0.01-0.1, so appearance weights are small.
 # Defaults were chosen on raw VRDU ad-buy form pages (tokens, default crop window, label_balance 0.5;
 # the PCA weight was chosen without label balance)
-DEFAULT_KNN_WEIGHTS = {"x": 1.0, "y": 0.1, "w": 1.0, "h": 1.0, "hog": 0.4, "pca": 0.1}
+DEFAULT_KNN_WEIGHTS = {"x": 1.0, "y": 1.0, "w": 1.0, "h": 1.0, "hog": 0.4, "pca": 0.1}
 
 # prior std of line item offsets [dx, dy] relative to page size, used when a pair has few samples.
 # x: median spread of pairs with >= 5 samples in VRDU ad-buy forms (~0.015). y: spreads inside a row are tiny,
@@ -336,7 +336,7 @@ def class_balance_weights(train_labels, labels, label_balance):
     return w / w.mean()
 
 
-def unary_potential(test_annotation, pooled_training_annotations, k=9, weights=None, appearance="pca",
+def unary_potential(test_annotation, pooled_training_annotations, k=3, weights=None, appearance="pca",
                     crop_box=(0.3, 0.06), crop_size=(64, 16), hog_cell=8, pca_components=16, min_pca_samples=32,
                     smoothing=0.01, label_balance=0.0):
     """
