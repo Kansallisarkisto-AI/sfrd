@@ -445,6 +445,12 @@ class RootModel:
         self.root_shape = training[0]["image"].shape
         self.standard_pages = [{"standard_boxes": page["standard_boxes"]} for page in training]
         self.template_boxes = template_boxes(self.standard_pages)
+        # Only the first max_pooled templates are pooled (training is ordered from most to least inliers, the closest
+        # template first) for the line items of every mode, the hull regions and the lineitem1 standard fields.
+        # The standard mode template boxes still come from the first page of the whole pool that has the field.
+        max_pooled = options.get("max_pooled")
+        pooled = training[:max_pooled] if max_pooled else training
+        self.hull_pages = self.standard_pages[:len(pooled)]
         self._hull_regions = {}
         unary_kwargs = {"appearance": options["appearance"]}
         self.prepared = {}
@@ -452,14 +458,14 @@ class RootModel:
             warnings.simplefilter("ignore")
             if any(mode in modes for mode in TEMPLATE_MODES):
                 # line items trained without the standard field labels (shared by the template modes)
-                self.prepared["template"] = PreparedTraining([_relabel(page, line_fields) for page in training],
+                self.prepared["template"] = PreparedTraining([_relabel(page, line_fields) for page in pooled],
                                                              glue=options["glue"], **unary_kwargs)
             if "lineitem1" in modes:
-                self.prepared["lineitem1"] = PreparedTraining(training, glue=options["glue"], **unary_kwargs)
+                self.prepared["lineitem1"] = PreparedTraining(pooled, glue=options["glue"], **unary_kwargs)
 
     def hull_regions(self, shape):
         if shape not in self._hull_regions:
-            self._hull_regions[shape] = hull_regions(self.standard_pages, shape)
+            self._hull_regions[shape] = hull_regions(self.hull_pages, shape)
         return self._hull_regions[shape]
 
 
@@ -1030,7 +1036,8 @@ def run_split(split_file, dataset_dir, meta, records, args):
                        "fit_time_limit": args.fit_time_limit,
                        "association_overlap_threshold": args.association_overlap_threshold,
                        "clip_min_token_fraction": args.clip_min_token_fraction,
-                       "hull_shape": args.hull_shape})
+                       "hull_shape": args.hull_shape,
+                       "max_pooled": args.max_pooled})
     # pages of one closest template go to a worker together, so that its RootModel is built once per worker
     chunks = prediction_chunks(test_alignment, args.processes)
     predictions = {}
@@ -1086,7 +1093,8 @@ def run_split(split_file, dataset_dir, meta, records, args):
         payload = {"meta": {"method": f"sfrd-{mode}", "split": split_name, "unit": args.unit,
                             "appearance": args.appearance, "standard_fields": mode, "eval_set": args.eval_set,
                             **({"valid_seed": args.valid_seed} if args.eval_set == "valid" else {}),
-                            **({"hull_shape": args.hull_shape} if mode == "hull" else {})},
+                            **({"hull_shape": args.hull_shape} if mode == "hull" else {}),
+                            "max_pooled": args.max_pooled},
                    "results": results}
         with open(out_dir / f"{split_name}-test_predictions.json", "w", encoding="utf-8") as f:
             json.dump(payload, f)
@@ -1146,6 +1154,10 @@ def main():
                              "(default <cache_dir>/features; about 1.5 MB per page)")
     parser.add_argument("--no_feature_cache", action="store_true",
                         help="compute the features in every align_pages() call instead of caching them on disk")
+    parser.add_argument("--max_pooled", type=int, default=None,
+                        help="pool only the N templates with the most inliers (the closest template counts as one, "
+                             "1 = only the closest template) for the line items of every mode, the hull regions and "
+                             "the lineitem1 standard fields; default all of the component")
     parser.add_argument("--root_cache_size", type=int, default=2,
                         help="closest templates whose prepared training set (models, regions) a worker keeps")
     parser.add_argument("--unit", default="tokens", help="OCR unit: tokens | lines | paragraphs | blocks")
