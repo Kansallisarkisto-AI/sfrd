@@ -43,7 +43,7 @@
 #                   A field's value is the run of consecutive units with that label with the highest sum of unary
 #                   probabilities, on any page of the document.
 #   5. The predictions are written in the format of the VRDU evaluation toolkit
-#      (vrdu.evaluate --extraction_path): <output_dir>/<mode>/<split name>-test_predictions.json with
+#      (vrdu.evaluate --extraction_path): <output_dir>/<mode>/<split name>-<eval set>_predictions.json with
 #      {"meta": {...}, "results": {filename: [[entity_name, [text, [page, x1, y1, x2, y2], [[start, end], ...]]], ...]}}
 #      Line item fields are listed one line item after another, each in OCR text order, which is the order of the
 #      nested entity names in the VRDU annotations. The toolkit regroups the flat list into line items, starting a
@@ -57,12 +57,13 @@
 #   python -m vrdu.evaluate --base_dirpath /path/to/vrdu/ad-buy-form --extraction_path out/standard \
 #       --eval_output_path out/standard-results.tsv
 #
-# Validation set (--eval_set valid): instead of the test documents of a split, n documents sampled at random from its
-# validation documents are predicted, n = the number of test documents (at most all validation documents; seeded by
-# --valid_seed and the split name). The toolkit scores only the documents in the "test" list of the split file, so
-# <output_dir>/eval_base/ is written with main/ (a link to the dataset's main/) and few_shot-splits/ with split
-# files of the same names whose "test" list is the sampled validation documents. Evaluate with
-#   python -m vrdu.evaluate --base_dirpath out/eval_base --extraction_path out/standard ...
+# Validation set (--eval_set valid): instead of the test documents of a split, all validation documents of the split
+# (its "valid" list, as is) are predicted, with the same training documents. The predictions are written to
+# <output_dir>/<mode>/<split name>-valid_predictions.json (next to any -test_predictions.json of a test run), and the
+# diagnostics to <output_dir>/diagnostics/<split name>-valid.json. Evaluate them with a VRDU toolkit that supports
+# the validation set:
+#   python -m vrdu.evaluate --base_dirpath /path/to/vrdu/ad-buy-form --extraction_path out/standard \
+#       --eval_set valid --eval_output_path out/standard-valid-results.tsv
 
 import argparse
 import collections
@@ -72,7 +73,6 @@ import json
 import multiprocessing as mp
 import os
 import pickle
-import random
 import time
 import warnings
 from pathlib import Path
@@ -968,45 +968,20 @@ def document_predictions(page_predictions, mode, standard_fields):
 # Splits
 
 
-def sample_validation(split, split_name, seed=0):
-    """
-    n documents sampled at random (without replacement) from the validation documents of a split, n = the number of
-    test documents of the split, at most all validation documents. Deterministic for a seed and split name.
-    """
-    valid = list(split["valid"])
-    n = min(len(split["test"]), len(valid))
-    return random.Random(f"{seed}-{split_name}").sample(valid, n)
-
-
-def write_eval_split(eval_base, dataset_dir, split_name, split, eval_files):
-    """
-    Evaluation base directory for the VRDU toolkit: main/ linked to the dataset's main/, and the split file with the
-    evaluated documents as its "test" list (the toolkit scores only those), training documents unchanged.
-    """
-    eval_base = Path(eval_base)
-    (eval_base / "few_shot-splits").mkdir(parents=True, exist_ok=True)
-    main = eval_base / "main"
-    if not main.exists():
-        os.symlink(os.path.abspath(Path(dataset_dir) / "main"), main)
-    used = set(eval_files)
-    derived = {"train": list(split["train"]), "valid": [f for f in split["valid"] if f not in used],
-               "test": list(eval_files)}
-    with open(eval_base / "few_shot-splits" / f"{split_name}.json", "w", encoding="utf-8") as f:
-        json.dump(derived, f)
+def eval_files_of_split(split, eval_set):
+    """The documents of a split that are predicted and evaluated: its "test" or "valid" list, as is."""
+    return list(split[eval_set])
 
 
 def run_split(split_file, dataset_dir, meta, records, args):
     split_name = Path(split_file).stem
     with open(split_file, encoding="utf-8") as f:
         split = json.load(f)
-    train_files, test_files = list(split["train"]), list(split["test"])
-    n_test = len(test_files)
-    if args.eval_set == "valid":
-        test_files = sample_validation(split, split_name, args.valid_seed)
-        write_eval_split(Path(args.output_dir) / "eval_base", dataset_dir, split_name, split, test_files)
-        if len(test_files) < n_test:
-            print(f"  validation set has {len(test_files)} documents, fewer than the {n_test} test documents: "
-                  f"using all of them", flush=True)
+    # test_files: the evaluated documents, the test or the validation documents of the split (--eval_set)
+    train_files, test_files = list(split["train"]), eval_files_of_split(split, args.eval_set)
+    if not test_files:
+        print(f"=== {split_name}: no {args.eval_set} documents, skipped", flush=True)
+        return None
     print(f"=== {split_name}: {len(train_files)} training and {len(test_files)} {args.eval_set} documents", flush=True)
     t0 = time.time()
 
@@ -1015,7 +990,7 @@ def run_split(split_file, dataset_dir, meta, records, args):
 
     work_dir = Path(args.output_dir) / "work"
     alignment_file = work_dir / (f"{split_name}-alignment.pkl" if args.eval_set == "test"
-                                 else f"{split_name}-valid_SD_{args.valid_seed}-alignment.pkl")
+                                 else f"{split_name}-valid-alignment.pkl")
     if args.reuse_alignment and alignment_file.exists():
         with open(alignment_file, "rb") as f:
             alignment = pickle.load(f)
@@ -1061,8 +1036,6 @@ def run_split(split_file, dataset_dir, meta, records, args):
     n_test_pages = sum(len(records[f]["ocr"]["pages"]) for f in test_files)
     diagnostics = {"split": split_name, "eval_set": args.eval_set, "train_documents": len(train_files),
                    "test_documents": len(test_files),
-                   **({"valid_seed": args.valid_seed, "split_test_documents": n_test,
-                       "split_valid_documents": len(split["valid"])} if args.eval_set == "valid" else {}),
                    "train_pages": sum(len(records[f]["ocr"]["pages"]) for f in train_files),
                    "train_pages_aligned_to_other_training_pages": len(alignment["train_links"]),
                    "components_with_training_pages": sum(any(k[0] in train_set for k in c)
@@ -1092,17 +1065,17 @@ def run_split(split_file, dataset_dir, meta, records, args):
         out_dir.mkdir(parents=True, exist_ok=True)
         payload = {"meta": {"method": f"sfrd-{mode}", "split": split_name, "unit": args.unit,
                             "appearance": args.appearance, "standard_fields": mode, "eval_set": args.eval_set,
-                            **({"valid_seed": args.valid_seed} if args.eval_set == "valid" else {}),
                             **({"hull_shape": args.hull_shape} if mode == "hull" else {}),
                             "max_pooled": args.max_pooled},
                    "results": results}
-        with open(out_dir / f"{split_name}-test_predictions.json", "w", encoding="utf-8") as f:
+        with open(out_dir / f"{split_name}-{args.eval_set}_predictions.json", "w", encoding="utf-8") as f:
             json.dump(payload, f)
         diagnostics[f"{mode}_line_items_merged_by_toolkit_grouping"] = merges
     diagnostics["seconds_total"] = round(time.time() - t0, 1)
     diag_dir = Path(args.output_dir) / "diagnostics"
     diag_dir.mkdir(parents=True, exist_ok=True)
-    with open(diag_dir / f"{split_name}.json", "w", encoding="utf-8") as f:
+    diag_name = split_name if args.eval_set == "test" else f"{split_name}-{args.eval_set}"
+    with open(diag_dir / f"{diag_name}.json", "w", encoding="utf-8") as f:
         json.dump(diagnostics, f, indent=1)
     print(json.dumps(diagnostics), flush=True)
     return diagnostics
@@ -1166,10 +1139,8 @@ def main():
     parser.add_argument("--keep_small", action="store_true",
                         help="keep fitted line items with fewer fields than any training line item")
     parser.add_argument("--eval_set", choices=("test", "valid"), default="test",
-                        help="valid: predict n random validation documents instead of the test documents, n = the "
-                             "number of test documents of the split (at most all validation documents), and write "
-                             "<output_dir>/eval_base/ to evaluate them with vrdu.evaluate --base_dirpath")
-    parser.add_argument("--valid_seed", type=int, default=0, help="seed of the validation sample")
+                        help="valid: predict all validation documents of each split instead of its test documents "
+                             "and write <split>-valid_predictions.json (evaluate with vrdu.evaluate --eval_set valid)")
     parser.add_argument("--fit_time_limit", type=float, default=None, help="time limit (s) of fit_model() per page")
     args = parser.parse_args()
 
