@@ -13,8 +13,8 @@ import numpy as np
 
 from .optimization import fit_model
 from .postprocessing import drop_small_line_items
-from .potentials import (BACKGROUND_LABEL, allowed_pairs, fit_pairwise, fit_unary, min_line_item_fields,
-                         pairwise_potential, unary_potential)
+from .potentials import (BACKGROUND_LABEL, allowed_pairs, field_skip_penalties, fit_pairwise, fit_unary,
+                         min_line_item_fields, pairwise_potential, unary_potential)
 from .preprocessing import glue_test_annotation, glue_training_page
 
 
@@ -23,10 +23,16 @@ class PreparedTraining:
     Everything label_page() derives from the training pages alone, done once so that many test pages can be labeled
     with the same training pages (see label_page_prepared()): the glued training pages, the fitted unary potentials
     (on tokens for gluing and on the glued units) and the fitted pairwise potential.
+    skip_penalty: fit_model() penalty of a missing line item field. With per_field_skip it is scaled per field by how
+    often the training line items have the field (see potentials.field_skip_penalties(), smoothed with
+    skip_prior_weight), and self.skip_penalty is the resulting {label: penalty} dict; otherwise it is the number as is.
+    A skip_penalty in the fit_kwargs of label_page_prepared() overrides self.skip_penalty.
     """
 
-    def __init__(self, train_pages, glue=True, glue_min_prob=0.3, **unary_kwargs):
+    def __init__(self, train_pages, glue=True, glue_min_prob=0.3, skip_penalty=5.0, per_field_skip=False,
+                 skip_prior_weight=1.0, **unary_kwargs):
         self.glue, self.glue_min_prob = glue, glue_min_prob
+        self.skip_penalty = skip_penalty
         self.empty = not train_pages
         if self.empty:
             return
@@ -35,11 +41,13 @@ class PreparedTraining:
         self.unit_unary = fit_unary(unit_pages, **unary_kwargs)
         self.pairwise = fit_pairwise(unit_pages) if allowed_pairs(unit_pages) else None
         self.min_fields = min_line_item_fields(unit_pages)
+        if per_field_skip:
+            self.skip_penalty = field_skip_penalties(unit_pages, skip_penalty, skip_prior_weight)
 
 
 def label_page_prepared(test_annotation, prepared, drop_small=True, fit_kwargs=None):
     """label_page() with the training side already done (PreparedTraining), same result"""
-    fit_kwargs = fit_kwargs or {}
+    fit_kwargs = {"skip_penalty": prepared.skip_penalty, **(fit_kwargs or {})}
     boxes = test_annotation["boxes"]
     if not boxes or prepared.empty:
         return {"units": [], "labels": [], "line_items": [], "U": np.zeros((0, 0)), "label_list": []}
@@ -65,7 +73,8 @@ def label_page_prepared(test_annotation, prepared, drop_small=True, fit_kwargs=N
 
 
 def label_page(test_annotation, train_pages, glue=True, glue_min_prob=0.3, drop_small=True, fit_kwargs=None,
-               unary=unary_potential, pairwise=pairwise_potential, **unary_kwargs):
+               unary=unary_potential, pairwise=pairwise_potential, skip_penalty=5.0, per_field_skip=False,
+               skip_prior_weight=1.0, **unary_kwargs):
     """
     test_annotation: {"image", "boxes"} with unlabeled OCR units (x, y, w, h relative, and "text", "segments",
                      "glued" if available), in the frame of the training pages
@@ -74,12 +83,16 @@ def label_page(test_annotation, train_pages, glue=True, glue_min_prob=0.3, drop_
       "units": the units that were labeled (glued words if glue, each with "tokens": the test boxes it was made from)
       "labels": fitted label of every unit, "line_items": fitted line items as lists of unit indices
       "U", "label_list": the unary potential of the units and its label axis
+    skip_penalty, per_field_skip, skip_prior_weight: skip penalty of fit_model(), see PreparedTraining (a skip_penalty
+    in fit_kwargs overrides them)
     To label many pages with the same training pages, prepare them once: PreparedTraining + label_page_prepared().
     """
     if unary is unary_potential and pairwise is pairwise_potential:
         if not test_annotation["boxes"] or not train_pages:
             return label_page_prepared(test_annotation, PreparedTraining([]))
-        prepared = PreparedTraining(train_pages, glue=glue, glue_min_prob=glue_min_prob, **unary_kwargs)
+        prepared = PreparedTraining(train_pages, glue=glue, glue_min_prob=glue_min_prob, skip_penalty=skip_penalty,
+                                    per_field_skip=per_field_skip, skip_prior_weight=skip_prior_weight,
+                                    **unary_kwargs)
         return label_page_prepared(test_annotation, prepared, drop_small=drop_small, fit_kwargs=fit_kwargs)
 
     # custom potential functions
@@ -98,6 +111,9 @@ def label_page(test_annotation, train_pages, glue=True, glue_min_prob=0.3, drop_
     units = test_annotation["boxes"]
 
     U, labels = unary(test_annotation, train_pages, **unary_kwargs)
+    if per_field_skip:
+        skip_penalty = field_skip_penalties(train_pages, skip_penalty, skip_prior_weight)
+    fit_kwargs = {"skip_penalty": skip_penalty, **fit_kwargs}
     if allowed_pairs(train_pages):
         P = pairwise(test_annotation, train_pages)
         fitted, fitted_items, _ = fit_model((U, labels), P, **fit_kwargs)

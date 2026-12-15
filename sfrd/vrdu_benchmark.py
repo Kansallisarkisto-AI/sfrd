@@ -491,19 +491,21 @@ class RootModel:
         # smallest number of fields of a real training line item, for dropping small fitted line items in the
         # standarditem mode (the standard field line items are not counted)
         self.line_min_fields = min_line_item_fields(pooled)
-        unary_kwargs = {"appearance": options["appearance"]}
+        prepared_kwargs = {"appearance": options["appearance"], "skip_penalty": options["skip_penalty"],
+                           "per_field_skip": options["per_field_skip"],
+                           "skip_prior_weight": options["skip_prior_weight"]}
         self.prepared = {}
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
             if "standard" in modes:
                 # line items trained without the standard field labels
                 self.prepared["standard"] = PreparedTraining([_relabel(page, line_fields) for page in pooled],
-                                                             glue=options["glue"], **unary_kwargs)
+                                                             glue=options["glue"], **prepared_kwargs)
             if "standarditem" in modes:
                 self.alias_field = {}  # standard field label or alias -> field
                 self.prepared["standarditem"] = PreparedTraining(
                     [with_standard_item(page, standard_fields, self.alias_field) for page in pooled],
-                    glue=options["glue"], **unary_kwargs)
+                    glue=options["glue"], **prepared_kwargs)
 
 
 class Annotator:
@@ -926,7 +928,9 @@ def run_split(split_file, dataset_dir, meta, records, args):
                        "fit_time_limit": args.fit_time_limit,
                        "association_overlap_threshold": args.association_overlap_threshold,
                        "clip_min_token_fraction": args.clip_min_token_fraction,
-                       "max_pooled": args.max_pooled})
+                       "max_pooled": args.max_pooled, "skip_penalty": args.skip_penalty,
+                       "per_field_skip": not args.uniform_skip_penalty,
+                       "skip_prior_weight": args.skip_prior_weight})
     # pages of one closest template go to a worker together, so that its RootModel is built once per worker
     chunks = prediction_chunks(test_alignment, args.processes)
     predictions = {}
@@ -979,7 +983,9 @@ def run_split(split_file, dataset_dir, meta, records, args):
         out_dir.mkdir(parents=True, exist_ok=True)
         payload = {"meta": {"method": f"sfrd-{mode}", "split": split_name, "unit": args.unit,
                             "appearance": args.appearance, "standard_fields": mode, "eval_set": args.eval_set,
-                            "max_pooled": args.max_pooled},
+                            "max_pooled": args.max_pooled, "skip_penalty": args.skip_penalty,
+                            "per_field_skip": not args.uniform_skip_penalty,
+                            "skip_prior_weight": args.skip_prior_weight},
                    "results": results}
         with open(out_dir / f"{split_name}-{args.eval_set}_predictions.json", "w", encoding="utf-8") as f:
             json.dump(payload, f)
@@ -1052,6 +1058,15 @@ def main():
                         help="valid: predict all validation documents of each split instead of its test documents "
                              "and write <split>-valid_predictions.json (evaluate with vrdu.evaluate --eval_set valid)")
     parser.add_argument("--fit_time_limit", type=float, default=None, help="time limit (s) of fit_model() per page")
+    parser.add_argument("--skip_penalty", type=float, default=5.0,
+                        help="fit_model() penalty of a line item field missing from a line item (standard field line "
+                             "items included), scaled per field unless --uniform_skip_penalty")
+    parser.add_argument("--uniform_skip_penalty", action="store_true",
+                        help="the same --skip_penalty for every field, instead of scaling it per field by the fraction "
+                             "of training line items that have the field (lineitems.potentials.field_skip_penalties)")
+    parser.add_argument("--skip_prior_weight", type=float, default=1.0,
+                        help="pseudo-line items with the field that smooth the per field skip penalty towards the "
+                             "full --skip_penalty (0 = raw training fractions)")
     args = parser.parse_args()
 
     if args.config:

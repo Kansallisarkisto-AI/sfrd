@@ -61,6 +61,55 @@ def min_line_item_fields(pooled_training_annotations):
                default=0)
 
 
+def field_frequencies(pooled_training_annotations):
+    """
+    {line item label: (number of training line items with the label, number of training line items of its kind)}.
+    Line items of one kind are those whose labels are linked by co-occurring in some training line item (e.g. the real
+    line items of a VRDU form and the standard field line item of the standarditem mode are different kinds), so a
+    field is only counted against the line items it could have been in.
+    """
+    items = [{box["label"] for box in item} for item in pooled_line_items(pooled_training_annotations)]
+    items = [labels for labels in items if labels]
+    parent = {}
+
+    def find(x):
+        parent.setdefault(x, x)
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    for labels in items:
+        first, *rest = labels
+        for label in rest:
+            parent[find(label)] = find(first)
+    with_label, of_kind = {}, {}
+    for labels in items:
+        kind = find(next(iter(labels)))
+        of_kind[kind] = of_kind.get(kind, 0) + 1
+        for label in labels:
+            with_label[label] = with_label.get(label, 0) + 1
+    return {label: (count, of_kind[find(label)]) for label, count in with_label.items()}
+
+
+def field_skip_penalties(pooled_training_annotations, skip_penalty=5.0, prior_weight=1.0):
+    """
+    Per field skip penalties for fit_model(skip_penalty=...): skip_penalty times the smoothed fraction of the training
+    line items (of the field's kind, see field_frequencies()) that have the field,
+        penalty = skip_penalty * (n_with + prior_weight) / (n_kind + prior_weight)
+    A field that every training line item has keeps (nearly) the full skip_penalty, so forms with complete line items
+    behave as with a single penalty, while a field that most training line items lack (e.g. an optional signer title,
+    or a standard field that is only on another page) is cheap to leave out, instead of being filled with whatever
+    unit fits best. prior_weight pseudo-line items that have the field pull small samples towards the full penalty
+    (0 = raw fractions).
+    """
+    if prior_weight < 0:
+        raise ValueError(f"prior_weight must be >= 0, got {prior_weight}")
+    return {label: skip_penalty * (n_with + prior_weight) / (n_kind + prior_weight) if n_kind + prior_weight > 0
+            else skip_penalty
+            for label, (n_with, n_kind) in field_frequencies(pooled_training_annotations).items()}
+
+
 def label_list(pooled_training_annotations):
     """Sorted labels of training boxes (including BACKGROUND_LABEL if present), the label axis of the unary potential"""
     return sorted({box["label"] for ann in pooled_training_annotations for box in ann["boxes"]})

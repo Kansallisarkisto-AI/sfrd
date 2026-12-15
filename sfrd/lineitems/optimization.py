@@ -5,26 +5,63 @@ from ..unionfind import UnionFind
 from .potentials import BACKGROUND_LABEL
 
 
-def skipped_fields(pairs, label_a, label_b):
+def skipped_fields(pairs, label_a, label_b, weights=None):
     """
     Number of line item fields that an edge from label_a to label_b skips: the labels k between them in canonical
     order, i.e. with both (label_a, k) and (k, label_b) allowed. 0 for consecutive fields and for label_a == label_b.
     pairs: allowed label pairs (the keys of pairwise_potentials), each in canonical order
+    weights: optional {label: weight}; with it the sum of the weights of the skipped fields instead of their number
     """
     if label_a == label_b:
         return 0
     line_labels = {label for pair in pairs for label in pair}
-    return sum((label_a, k) in pairs and (k, label_b) in pairs for k in line_labels if k not in (label_a, label_b))
+    return sum(_weight(weights, k) for k in line_labels
+               if k not in (label_a, label_b) and (label_a, k) in pairs and (k, label_b) in pairs)
 
 
-def fields_before(pairs, label):
-    """Number of line item fields before label in canonical order (labels k with (k, label) allowed)"""
-    return sum(1 for k, b in pairs if b == label and k != label)
+def fields_before(pairs, label, weights=None):
+    """
+    Number of line item fields before label in canonical order (labels k with (k, label) allowed), or the sum of their
+    weights with weights = {label: weight}
+    """
+    return sum(_weight(weights, k) for k, b in pairs if b == label and k != label)
 
 
-def fields_after(pairs, label):
-    """Number of line item fields after label in canonical order (labels k with (label, k) allowed)"""
-    return sum(1 for a, k in pairs if a == label and k != label)
+def fields_after(pairs, label, weights=None):
+    """
+    Number of line item fields after label in canonical order (labels k with (label, k) allowed), or the sum of their
+    weights with weights = {label: weight}
+    """
+    return sum(_weight(weights, k) for a, k in pairs if a == label and k != label)
+
+
+def _weight(weights, label):
+    if weights is None:
+        return 1
+    try:
+        return weights[label]
+    except KeyError:
+        raise KeyError(f"no skip penalty for line item field {label!r}") from None
+
+
+def skip_penalty_per_field(skip_penalty, pairs):
+    """
+    {line item label: penalty} from the skip_penalty argument of fit_model(): a number (the same penalty for every
+    field) or a {label: penalty} dict (e.g. from field_skip_penalties()), which must have every line item label of
+    pairs. Penalties must be >= 0.
+    """
+    line_labels = {label for pair in pairs for label in pair}
+    if isinstance(skip_penalty, dict):
+        missing = sorted(line_labels - set(skip_penalty))
+        if missing:
+            raise KeyError(f"skip_penalty has no penalty for the line item fields {missing}")
+        penalties = {label: float(skip_penalty[label]) for label in line_labels}
+    else:
+        penalties = {label: float(skip_penalty) for label in line_labels}
+    negative = sorted(label for label, value in penalties.items() if value < 0)
+    if negative:
+        raise ValueError(f"skip penalties must be >= 0, got negative ones for {negative}")
+    return penalties
 
 
 def top_k_edges_per_box(p, q, a, b, value, n, pair_top_k):
@@ -61,6 +98,8 @@ def prune_dominated_edges(edges, U, line_labels, before, after, unary_weight, sk
     disappear, which only helps). So if value + skip_penalty * (after[a] + before[b]) + gain_p + gain_q < -margin,
     removing the edge gives a strictly better solution and the edge can be dropped.
     Without labels outside line items a box cannot leave its label, and nothing is pruned.
+    before, after: {label: number of fields} with a skip_penalty per field, or {label: cost} (e.g. sums of per field
+    penalties, see fields_before(weights=...)) with skip_penalty=1.0, as fit_model() calls it.
     """
     other = [c for c in range(U.shape[1]) if c not in line_labels]
     if not other or not edges:
@@ -93,16 +132,19 @@ def fit_model(unary_potentials, pairwise_potentials, unary_weight=1.0, pairwise_
     the same field (several tokens of one field) only go forward in box order, so chains have no cycles.
     Line items are the connected components of the chosen edges, so any number of line items (and any number of
     boxes per field) can be found.
-    A field can be missing from a line item, at a cost of skip_penalty per missing field (0 makes missing fields free):
+    A field can be missing from a line item, at a cost of its skip penalty (0 makes missing fields free):
     - inside the chain: an edge a -> c skips the fields between a and c (see skipped_fields()), so a -> c is only
       chosen when no box fits as b in between
     - at the start: a box that starts a chain (no incoming edge) pays for the fields before its label
       (see fields_before()), e.g. a chain b -> c misses a
     - at the end: a box that ends a chain (no outgoing edge) pays for the fields after its label (see fields_after())
-    So a line item pays skip_penalty times the number of line item fields it does not have. Since every box has at
+    So a line item pays the sum of the skip penalties of the line item fields it does not have. Since every box has at
     most one incoming and one outgoing edge, "starts a chain" is linear: box p has label a and no edge comes into
     (p, a). All costs are constants per label or label pair, fixed before solving.
 
+    skip_penalty: the penalty of every missing field (a number), or {line item label: penalty} for a penalty per field,
+    e.g. field_skip_penalties() of the training pages, so that fields that are often missing in the training line
+    items are cheap to leave out. A dict must have every line item label of pairwise_potentials.
     unary_potentials: (U, labels) from unary_potential()
     pairwise_potentials: {(label_a, label_b): P} from pairwise_potential(). Only these label pairs can be edges.
     The potentials are filtered first to keep the model small:
@@ -123,6 +165,7 @@ def fit_model(unary_potentials, pairwise_potentials, unary_weight=1.0, pairwise_
     n = len(U)
     index = {label: a for a, label in enumerate(labels)}
     line_labels = {index[label] for pair in pairwise_potentials for label in pair}
+    penalties = skip_penalty_per_field(skip_penalty, pairwise_potentials)  # {label: penalty of missing it}
 
     # filter the edges: (p, q, a, b, value) means box p has label a and box q has label b, value is the weighted
     # pairwise potential minus the skip cost. For each label pair keep the pair_top_k best edges of every row and of
@@ -135,7 +178,7 @@ def fit_model(unary_potentials, pairwise_potentials, unary_weight=1.0, pairwise_
             scores[np.tril_indices(n)] = -np.inf  # tokens of one field only link forward, no edge to itself
         else:
             scores[np.arange(n), np.arange(n)] = -np.inf  # no edge from a box to itself
-        skip_cost = skip_penalty * skipped_fields(pairwise_potentials, label_a, label_b)
+        skip_cost = skipped_fields(pairwise_potentials, label_a, label_b, penalties)
         keep = np.zeros(scores.shape, dtype=bool)
         np.put_along_axis(keep, np.argsort(-scores, axis=1)[:, :pair_top_k], True, axis=1)
         np.put_along_axis(keep, np.argsort(-scores, axis=0)[:pair_top_k, :], True, axis=0)
@@ -147,12 +190,10 @@ def fit_model(unary_potentials, pairwise_potentials, unary_weight=1.0, pairwise_
         edge_value.append(pairwise_weight * scores[i, j] - skip_cost)
     edges = top_k_edges_per_box(*(np.concatenate(e) if e else np.zeros(0) for e in
                                   (edge_p, edge_q, edge_a, edge_b, edge_value)), n, pair_top_k)
-    if skip_penalty:
-        before = {a: fields_before(pairwise_potentials, labels[a]) for a in line_labels}
-        after = {a: fields_after(pairwise_potentials, labels[a]) for a in line_labels}
-    else:
-        before = after = {a: 0 for a in line_labels}
-    edges = prune_dominated_edges(edges, U, line_labels, before, after, unary_weight, skip_penalty, prune_margin)
+    # skip costs of starting (before) and ending (after) a chain at each line item label
+    before = {a: fields_before(pairwise_potentials, labels[a], penalties) for a in line_labels}
+    after = {a: fields_after(pairwise_potentials, labels[a], penalties) for a in line_labels}
+    edges = prune_dominated_edges(edges, U, line_labels, before, after, unary_weight, 1.0, prune_margin)
 
     h = highspy.Highs()
     h.setOptionValue("output_flag", False)
@@ -163,7 +204,7 @@ def fit_model(unary_potentials, pairwise_potentials, unary_weight=1.0, pairwise_
         h.setOptionValue("time_limit", float(time_limit))
 
     # every chosen label and edge has a constant value, so the objective is set as the variables' costs:
-    # unary_weight * U of the labels + edge values - skip_penalty * (before * starts + after * ends), with
+    # unary_weight * U of the labels + edge values - (before * starts + after * ends), with
     # starts = box_labels[p, a] - (edges into (p, a)), ends = box_labels[p, a] - (edges out of (p, a)), both 0 or 1.
     # A line item label costs the skips at both chain ends, and an edge refunds the end at p and the start at q
     out_edges = {(p, a): [] for p in range(n) for a in line_labels}
@@ -171,7 +212,7 @@ def fit_model(unary_potentials, pairwise_potentials, unary_weight=1.0, pairwise_
     for e, (p, q, a, b, _) in enumerate(edges):
         out_edges[p, a].append(e)
         in_edges[q, b].append(e)
-    label_cost = np.array([skip_penalty * (before[a] + after[a]) if a in line_labels else 0.0
+    label_cost = np.array([before[a] + after[a] if a in line_labels else 0.0
                            for a in range(len(labels))])
     # a box can only have a line item label if an edge gives it that label
     label_ub = np.ones((n, len(labels)))
@@ -182,7 +223,7 @@ def fit_model(unary_potentials, pairwise_potentials, unary_weight=1.0, pairwise_
     # box_labels[p, a]: box p has label labels[a]
     box_labels = h.addBinaries(n, len(labels), obj=(unary_weight * U - label_cost).ravel().tolist(),
                                ub=label_ub.ravel().tolist())
-    edge_vars = h.addBinaries(len(edges), obj=[value + skip_penalty * (after[a] + before[b])
+    edge_vars = h.addBinaries(len(edges), obj=[value + after[a] + before[b]
                                                for _, _, a, b, value in edges])
 
     # every box has exactly one label
