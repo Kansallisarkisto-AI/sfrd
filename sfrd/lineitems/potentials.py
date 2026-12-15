@@ -336,9 +336,9 @@ def class_balance_weights(train_labels, labels, label_balance):
     return w / w.mean()
 
 
-def unary_potential(test_annotation, pooled_training_annotations, k=9, weights=None, appearance="pca",
+def unary_potential(test_annotation, pooled_training_annotations, k=3, weights=None, appearance="pca",
                     crop_box=(0.3, 0.06), crop_size=(64, 16), hog_cell=8, pca_components=16, min_pca_samples=32,
-                    smoothing=0.01, label_balance=0.5):
+                    smoothing=0.01, label_balance=0.0):
     """
     Calculate unary potential for different possible labels of bounding boxes in test_annotation based on k-NN to the training annotation
 
@@ -372,9 +372,9 @@ def fit_unary(pooled_training_annotations, **kwargs):
 class UnaryModel:
     """Fitted unary potential, see fit_unary()"""
 
-    def __init__(self, pooled_training_annotations, k=9, weights=None, appearance="pca", crop_box=(0.3, 0.06),
+    def __init__(self, pooled_training_annotations, k=3, weights=None, appearance="pca", crop_box=(0.3, 0.06),
                  crop_size=(64, 16), hog_cell=8, pca_components=16, min_pca_samples=32, smoothing=0.01,
-                 label_balance=0.5):
+                 label_balance=0.0):
         if label_balance < 0:
             raise ValueError(f"label_balance must be >= 0, got {label_balance}")
         self.weights = weights = {**DEFAULT_KNN_WEIGHTS, **(weights or {})}
