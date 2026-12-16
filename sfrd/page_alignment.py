@@ -857,7 +857,8 @@ def align_pages(
     excluded_pairs=None,
     return_edges=False,
     feature_cache_dir=None,
-    edge_cache=None
+    edge_cache=None,
+    return_landmarks=False
 ):
     """
     Aligns pages into one or more root/template coordinate systems.
@@ -881,12 +882,17 @@ def align_pages(
         feature_cache_dir: Optional directory of cached image features, shared between calls and runs.
         edge_cache: Optional dict of pairwise RANSAC results, kept by the caller between calls with the same
             configuration (see build_edges_and_features_parallel()).
+        return_landmarks: Also return the stable visual features of every root: its landmarks (keypoint tracks with
+            at least min_support observations from pages chained to the root, see canonical_landmarks()) at their
+            canonical positions in the root frame.
 
     Returns:
         tuple:
             - dict: Final alignment results indexed by image path.
             - list: Unaligned image paths.
             - list: Only with return_edges: (path_a, path_b, inlier count) of every pairwise alignment.
+            - dict: Only with return_landmarks: {root path: (n, 2) float64 array of the landmarks' x, y relative to
+              the root image size (0..1)}.
         None if no pair of images could be aligned.
     """
     all_images = roots + images_to_align
@@ -1044,10 +1050,17 @@ def align_pages(
                                                "transformation_to_root": transformation_to_root,
                                                "post_transformation": bspline,
                                                "inlier_count": inlier_count, "mean_residual": mean_residual}
+    out = (pretty_output_dict, unaligned)
     if return_edges:
-        graph_edges = [(all_images[i], all_images[j], int(w)) for i, j, _, _, w, _ in edges]
-        return pretty_output_dict, unaligned, graph_edges
-    return pretty_output_dict, unaligned
+        out += ([(all_images[i], all_images[j], int(w)) for i, j, _, _, w, _ in edges],)
+    if return_landmarks:
+        landmarks = {}
+        for root_idx in root_indices:
+            h_small, w_small = feats[root_idx][1][:2]  # lm_canon is in root thumbnail pixels
+            points = np.array(list(lm_canons[root_idx].values()), dtype=np.float64).reshape(-1, 2)
+            landmarks[all_images[root_idx]] = points / np.array([w_small, h_small], dtype=np.float64)
+        out += (landmarks,)
+    return out
 
 
 # simple tests during development

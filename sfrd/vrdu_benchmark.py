@@ -85,7 +85,7 @@ import numpy as np
 from .annotations_vrdu import line_item_fields_from_meta, ocr_boxes, record_to_pages
 from .lineitems.inference import PreparedTraining, label_page_prepared
 from .lineitems.postprocessing import drop_small_line_items
-from .lineitems.potentials import BACKGROUND_LABEL, min_line_item_fields
+from .lineitems.potentials import BACKGROUND_LABEL, DEFAULT_KNN_WEIGHTS, min_line_item_fields
 
 MODES = ("standard", "standarditem")
 
@@ -285,7 +285,8 @@ class RootFrame:
 
 def _align(images, roots, excluded_pairs=None, feature_cache_dir=None, edge_cache=None):
     """
-    align_pages() of images to roots. Returns ({image path: result}, [(path_a, path_b, inliers)] graph edges)
+    align_pages() of images to roots. Returns ({image path: result}, [(path_a, path_b, inliers)] graph edges,
+    {root path: (n, 2) relative landmark positions})
     feature_cache_dir, edge_cache: features cached on disk and RANSAC results cached between the calls of a split,
     so that pages that are in several calls (every root in every batch, the components again for pooling) are not
     processed again (see page_alignment.build_edges_and_features_parallel())
@@ -294,15 +295,23 @@ def _align(images, roots, excluded_pairs=None, feature_cache_dir=None, edge_cach
     from .page_alignment import align_pages
 
     if not images or not roots:
-        return {}, []
+        return {}, [], {}
     k = config["prefiltering"]["k"]
     config["prefiltering"]["k"] = max(1, min(k, len(images) + len(roots) - 2))  # NearestNeighbors needs k + 1 <= n
     try:
         result = align_pages(list(images), list(roots), None, excluded_pairs=excluded_pairs, return_edges=True,
-                             feature_cache_dir=feature_cache_dir, edge_cache=edge_cache)
+                             feature_cache_dir=feature_cache_dir, edge_cache=edge_cache, return_landmarks=True)
     finally:
         config["prefiltering"]["k"] = k
-    return ({}, []) if result is None else (result[0], result[2])
+    return ({}, [], {}) if result is None else (result[0], result[2], result[3])
+
+
+def _keep_most_landmarks(landmarks, node_of_path, found):
+    """Keep in landmarks ({root key: array}) the larger of the known and the found set of every root"""
+    for path, points in found.items():
+        key = node_of_path[str(path)]
+        if key not in landmarks or len(points) > len(landmarks[key]):
+            landmarks[key] = points
 
 
 def connected_components(nodes, links):
@@ -349,6 +358,9 @@ def align_split(records, train_files, test_files, cache_dir, work_dir, batch_siz
       "components": [[keys of training and test pages], ...] connected components of the alignment graph
       "pooled": {closest template key: {training key: {"result": ...}}} the other training pages of its component
                 aligned to it
+      "landmarks": {root key: (n, 2) array} stable visual features of the root (alignment landmarks, relative x, y in
+                the root frame), for the landmark count feature of the unary potential. A root is in several
+                align_pages() calls (batches of a, and c); it keeps the largest landmark set of them.
     Keys are (filename, page). Results have transformation_to_root, post_transformation, inlier_count, mean_residual.
     feature_cache_dir: directory of cached image features (None: features are computed in every call).
     """
@@ -373,13 +385,14 @@ def align_split(records, train_files, test_files, cache_dir, work_dir, batch_siz
     is_copy = {copy for copy in copy_of_key.values()}
 
     # a. training copies and test pages together, to all training pages
-    train_links, test_alignment, graph_links = {}, {}, []
+    train_links, test_alignment, graph_links, landmarks = {}, {}, [], {}
     own_root = {copy_of_key[key]: path for key, path in zip(train_keys, root_paths)}
     images = [copy_of_key[key] for key in train_keys] + [test_path_of[key] for key in test_keys]
     for batch in _batches(images, batch_size):
         excluded = [(image, own_root[image]) for image in batch if image in is_copy]
-        aligned, edges = _align(batch, root_paths, excluded_pairs=excluded, feature_cache_dir=feature_cache_dir,
-                                edge_cache=edge_cache)
+        aligned, edges, found = _align(batch, root_paths, excluded_pairs=excluded,
+                                       feature_cache_dir=feature_cache_dir, edge_cache=edge_cache)
+        _keep_most_landmarks(landmarks, node_of_path, found)
         graph_links.extend((node_of_path[str(a)], node_of_path[str(b)]) for a, b, _ in edges)
         for path, result in aligned.items():
             entry = {"root": node_of_path[str(result["root_path"])], "result": _strip_result(result)}
@@ -405,12 +418,14 @@ def align_split(records, train_files, test_files, cache_dir, work_dir, batch_siz
         for batch in _batches(images, batch_size):
             if not any(image in is_copy for image in batch):
                 continue
-            aligned, _ = _align(batch, [image_path(cache_dir, *root)], feature_cache_dir=feature_cache_dir,
-                                edge_cache=edge_cache)
+            aligned, _, found = _align(batch, [image_path(cache_dir, *root)], feature_cache_dir=feature_cache_dir,
+                                       edge_cache=edge_cache)
+            _keep_most_landmarks(landmarks, node_of_path, found)
             for path, result in aligned.items():
                 if str(path) in is_copy:
                     pooled[root][node_of_path[str(path)]] = {"result": _strip_result(result)}
-    return {"test": test_alignment, "train_links": train_links, "components": components, "pooled": pooled}
+    return {"test": test_alignment, "train_links": train_links, "components": components, "pooled": pooled,
+            "landmarks": landmarks}
 
 
 def _strip_result(result):
@@ -493,7 +508,8 @@ class RootModel:
         self.line_min_fields = min_line_item_fields(pooled)
         prepared_kwargs = {"appearance": options["appearance"], "skip_penalty": options["skip_penalty"],
                            "per_field_skip": options["per_field_skip"],
-                           "skip_prior_weight": options["skip_prior_weight"]}
+                           "skip_prior_weight": options["skip_prior_weight"],
+                           "weights": {"landmarks": options.get("landmark_weight", DEFAULT_KNN_WEIGHTS["landmarks"])}}
         self.prepared = {}
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
@@ -511,9 +527,11 @@ class RootModel:
 class Annotator:
     """Builds the page annotations of one split in root frames, with caches"""
 
-    def __init__(self, records, meta, cache_dir, pooled, unit="tokens", root_cache_size=2):
+    def __init__(self, records, meta, cache_dir, pooled, unit="tokens", root_cache_size=2, landmarks=None):
         """
         pooled: {closest template: {training page: {"result": alignment of the page to the template}}}
+        landmarks: {root: (n, 2) relative landmark positions in the root frame} (align_split()["landmarks"]). Every
+            annotation in the frame of a root with landmarks gets them as "landmarks" (unary landmark count feature).
         root_cache_size: number of RootModels kept (least recently used ones are dropped). Test pages are given to
             the workers grouped by closest template, so a small cache is enough.
         """
@@ -523,6 +541,7 @@ class Annotator:
         self.line_fields = line_item_fields_from_meta(meta)
         self.standard_fields = standard_field_names(meta)
         self.pooled = pooled
+        self.landmarks = landmarks or {}
         self.root_cache_size = max(1, root_cache_size)
         self._labeled = {}
         self._root_models = collections.OrderedDict()
@@ -599,8 +618,13 @@ class Annotator:
                         "line_items": [[moved[id(b)] for b in item] for item in page["line_items"]]}
                 standard = [(name, tuple(b)) for (name, _), b in zip(standard, xywh[n:])]
                 image = frame.warp_image(image, root_image.shape)
-            pages.append({**page, "image": image, "standard_boxes": standard, "key": key})
+            pages.append({**page, "image": image, "standard_boxes": standard, "key": key,
+                          **self._landmarks_of(root)})
         return pages
+
+    def _landmarks_of(self, root):
+        """{"landmarks": array} of a root with landmarks, else {} (the unary landmark feature is then off)"""
+        return {"landmarks": self.landmarks[root]} if root in self.landmarks else {}
 
     def root_model(self, root, modes, options):
         """RootModel of a closest template, from the least recently used cache"""
@@ -651,7 +675,8 @@ class Annotator:
                 if pos >= 0 and start < ends[order[pos]]:
                     members[order[pos]].append(i)
         lines = [{"x": x, "y": y, "w": w, "h": h, "units": m} for (x, y, w, h), m in zip(line_xywh, members) if m]
-        return {"image": frame.warp_image(image, root_shape), "boxes": units, "lines": lines}
+        return {"image": frame.warp_image(image, root_shape), "boxes": units, "lines": lines,
+                **self._landmarks_of(alignment["root"])}
 
 
 # ----------------------------------------------------------------------------------------------------------------
@@ -945,7 +970,7 @@ def run_split(split_file, dataset_dir, meta, records, args):
     t_align = time.time() - t0
 
     annotator = Annotator(records, meta, cache_dir, alignment["pooled"], args.unit,
-                          root_cache_size=args.root_cache_size)
+                          root_cache_size=args.root_cache_size, landmarks=alignment.get("landmarks"))
     _W.update(annotator=annotator, test_alignment=test_alignment, modes=args.standard_fields,
               options={"appearance": args.appearance, "glue": not args.no_glue, "drop_small": not args.keep_small,
                        "fit_time_limit": args.fit_time_limit,
@@ -953,7 +978,8 @@ def run_split(split_file, dataset_dir, meta, records, args):
                        "clip_min_token_fraction": args.clip_min_token_fraction,
                        "max_pooled": args.max_pooled, "skip_penalty": args.skip_penalty,
                        "per_field_skip": not args.uniform_skip_penalty,
-                       "skip_prior_weight": args.skip_prior_weight})
+                       "skip_prior_weight": args.skip_prior_weight,
+                       "landmark_weight": args.landmark_weight})
     # pages of one closest template go to a worker together, so that its RootModel is built once per worker
     chunks = prediction_chunks(test_alignment, args.processes)
     predictions = {}
@@ -1094,6 +1120,10 @@ def main():
     parser.add_argument("--skip_prior_weight", type=float, default=1.0,
                         help="pseudo-line items with the field that smooth the per field skip penalty towards the "
                              "full --skip_penalty (0 = raw training fractions)")
+    parser.add_argument("--landmark_weight", type=float, default=DEFAULT_KNN_WEIGHTS["landmarks"],
+                        help="k-NN weight of the unary feature: number of stable visual features (alignment landmarks "
+                             "of the root) inside the unit per unit area, scaled to 0..1 (0 = off). Alignments saved before the "
+                             "feature (--reuse_alignment) have no landmarks, the feature is then off")
     args = parser.parse_args()
 
     if args.config:

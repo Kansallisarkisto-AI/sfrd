@@ -9,6 +9,8 @@
 # x, y is the top left corner and all coordinates are relative to page size (0..1).
 # Boxes inside a line item are in canonical field order (and in reading order inside a field).
 # A test annotation is only the OCR output: "image" and unlabeled "boxes".
+# Optional "landmarks": (m, 2) array of the relative x, y of the root template's stable visual features (alignment
+# landmarks) in the frame of the annotation, for the landmark count feature of the unary potential.
 #
 # Potentials are log probabilities (or log densities).
 #
@@ -38,7 +40,21 @@ BACKGROUND_LABEL = "background"
 # different pages). Position differences are ~0.01-0.1, so appearance weights are small.
 # Defaults were chosen on raw VRDU ad-buy form pages (tokens, default crop window, label_balance 0.5;
 # the PCA weight was chosen without label balance)
-DEFAULT_KNN_WEIGHTS = {"x": 1.0, "y": 1.0, "w": 1.0, "h": 1.0, "hog": 0.4, "pca": 0.1}
+# landmarks: number of stable visual features (alignment landmarks, see landmark_counts()) inside the box divided by
+# the box area (see landmark_density()), scaled to 0..1. Many landmarks inside a box mean that it is printed template
+# content, i.e. likely background. Its weight is not tuned yet. The feature is only used when every training
+# annotation has "landmarks".
+DEFAULT_KNN_WEIGHTS = {"x": 1.0, "y": 1.0, "w": 1.0, "h": 1.0, "hog": 0.4, "pca": 0.1, "landmarks": 0.1}
+
+# percentile of the training boxes' landmark densities that is mapped to 1 by the landmark feature (larger ones clip)
+LANDMARK_SCALE_PERCENTILE = 95
+
+# smallest box area (relative to page area, 0.1% x 0.1% of the page) used by landmark_density(), so that zero size
+# boxes have a finite density
+MIN_LANDMARK_AREA = 1e-6
+
+# max number of (box, candidate point) pairs held in memory at once by count_points_in_boxes()
+_MAX_CANDIDATES = 1 << 22
 
 # prior std of line item offsets [dx, dy] relative to page size, used when a pair has few samples.
 # x: median spread of pairs with >= 5 samples in VRDU ad-buy forms (~0.015). y: spreads inside a row are tiny,
@@ -385,6 +401,91 @@ def class_balance_weights(train_labels, labels, label_balance):
     return w / w.mean()
 
 
+def count_points_in_boxes(points, boxes):
+    """
+    Number of points inside each box (borders included), vectorized.
+
+    points: (m, 2) array-like of x, y. boxes: (n, 4) array-like of x, y, w, h (same units as points).
+    Returns: (n,) int64 counts.
+
+    The points are sorted along one axis and each box takes its slice of that axis with a binary search, then only the
+    points of the slice are tested on the other axis: O((n + m) log m + candidates). The axis is the one whose slices
+    hold fewer candidates in total (y for word-like boxes, which are wider than tall). Candidates are processed in
+    chunks of boxes so that memory stays bounded for large boxes.
+    """
+    points = np.asarray(points, dtype=np.float64).reshape(-1, 2)
+    boxes = np.asarray(boxes, dtype=np.float64).reshape(-1, 4)
+    n = len(boxes)
+    counts = np.zeros(n, dtype=np.int64)
+    if n == 0 or len(points) == 0:
+        return counts
+    lo_corner = boxes[:, :2]
+    hi_corner = boxes[:, :2] + boxes[:, 2:]
+
+    best = None
+    for axis in (0, 1):
+        order = np.argsort(points[:, axis], kind="stable")
+        sorted_axis = points[order, axis]
+        lo = np.searchsorted(sorted_axis, lo_corner[:, axis], side="left")
+        hi = np.maximum(np.searchsorted(sorted_axis, hi_corner[:, axis], side="right"), lo)
+        total = int((hi - lo).sum())
+        if best is None or total < best[0]:
+            best = (total, axis, order, lo, hi)
+    total, axis, order, lo, hi = best
+    if total == 0:
+        return counts
+    other = 1 - axis
+    other_sorted = points[order, other]  # the other coordinate, in the order of the sorted axis
+    other_lo, other_hi = lo_corner[:, other], hi_corner[:, other]
+
+    lengths = hi - lo
+    ends = np.cumsum(lengths)
+    start = 0
+    while start < n:
+        # boxes start..stop-1 with at most _MAX_CANDIDATES candidates (at least one box per chunk)
+        base = ends[start - 1] if start else 0
+        stop = max(start + 1, int(np.searchsorted(ends, base + _MAX_CANDIDATES, side="right")))
+        stop = min(stop, n)
+        lens = lengths[start:stop]
+        m = int(lens.sum())
+        if m:
+            box_id = np.repeat(np.arange(start, stop), lens)
+            # index of every candidate: lo of its box + its offset inside the box's slice
+            offset = np.arange(m) - np.repeat(np.cumsum(lens) - lens, lens)
+            values = other_sorted[lo[box_id] + offset]
+            inside = (values >= other_lo[box_id]) & (values <= other_hi[box_id])
+            counts[start:stop] = np.bincount(box_id[inside] - start, minlength=stop - start)
+        start = stop
+    return counts
+
+
+def landmark_counts(annotation):
+    """
+    Number of stable visual features inside each box of an annotation: annotation["landmarks"] is an (m, 2) array of
+    the canonical positions (x, y, relative to page size, in the frame of the annotation) of the alignment landmarks
+    of the root template, i.e. keypoints that are chained across pages (see page_alignment.align_pages(
+    return_landmarks=True)). Returns (n_boxes,) int64, None if the annotation has no landmarks.
+    """
+    landmarks = annotation.get("landmarks")
+    if landmarks is None:
+        return None
+    boxes = annotation["boxes"]
+    return count_points_in_boxes(landmarks, [[b["x"], b["y"], b["w"], b["h"]] for b in boxes])
+
+
+def landmark_density(annotation, min_area=MIN_LANDMARK_AREA):
+    """
+    landmark_counts() divided by the area of each box (relative to page area, at least min_area), so that a large
+    unit (e.g. a long word or a text line) does not get a large count from its size alone.
+    Returns (n_boxes,) float64, None if the annotation has no landmarks.
+    """
+    counts = landmark_counts(annotation)
+    if counts is None:
+        return None
+    areas = np.array([b["w"] * b["h"] for b in annotation["boxes"]], dtype=np.float64).reshape(-1)
+    return counts / np.maximum(areas, min_area)
+
+
 def unary_potential(test_annotation, pooled_training_annotations, k=3, weights=None, appearance="pca",
                     crop_box=(0.3, 0.06), crop_size=(64, 16), hog_cell=8, pca_components=16, min_pca_samples=32,
                     smoothing=0.01, label_balance=1.0):
@@ -393,6 +494,11 @@ def unary_potential(test_annotation, pooled_training_annotations, k=3, weights=N
 
     k-NN features: top left location (x, y), width and height (w, h) and appearance of a fixed size image crop around
     the box (see box_crop()), each multiplied by its weight (weights overrides DEFAULT_KNN_WEIGHTS key by key).
+    If every training annotation has "landmarks" (stable visual features of the root template, see
+    landmark_counts()) and weights["landmarks"] > 0, the number of landmarks inside the box divided by the box area
+    (landmark_density()) is one more feature, divided by the LANDMARK_SCALE_PERCENTILE of the training boxes'
+    densities and clipped to 0..1. The test annotation
+    then needs "landmarks" too. Set weights={"landmarks": 0} to turn it off.
     appearance: "hog" (no fitting, works with any number of training boxes),
                 "pca" (default, PCA fitted on training crops, falls back to HoG with a warning if there are fewer than
                 min_pca_samples training boxes) or "none"
@@ -460,7 +566,23 @@ class UnaryModel:
         else:
             raise ValueError(f"unknown appearance mode {appearance!r}, use 'hog', 'pca' or 'none'")
 
-        train_feats = np.hstack([self._geometry(train), train_appearance])
+        # landmark density feature: only if its weight is used and every training page has landmarks (the test pages
+        # then must have them too). Densities (landmarks per box area) are scaled so that the
+        # LANDMARK_SCALE_PERCENTILE of the training boxes' densities is 1, then clipped to 0..1. If that percentile
+        # is 0 (most training boxes have no landmark), the largest training density is 1 instead
+        self.use_landmarks = (weights.get("landmarks", 0) > 0 and
+                              all(ann.get("landmarks") is not None for ann in pooled_training_annotations))
+        if self.use_landmarks:
+            train_density = np.concatenate([landmark_density(ann) for ann in pooled_training_annotations])
+            scale = float(np.percentile(train_density, LANDMARK_SCALE_PERCENTILE))
+            if scale <= 0:
+                scale = float(train_density.max())
+            self.landmark_scale = scale if scale > 0 else 1.0
+            train_landmarks = self._landmark_feature(train_density)
+        else:
+            train_landmarks = np.zeros((len(train), 0))
+
+        train_feats = np.hstack([self._geometry(train), train_appearance, train_landmarks])
 
         # k-NN vote: every neighbour votes for its label with its inverse distance, times the class weight of its
         # label. The vote is done here rather than in KNeighborsClassifier so that each weight is tied to its
@@ -474,6 +596,10 @@ class UnaryModel:
         w = self.weights
         return np.array([[box["x"] * w["x"], box["y"] * w["y"], box["w"] * w["w"], box["h"] * w["h"]]
                          for _, box in boxes])
+
+    def _landmark_feature(self, density):
+        """(n, 1) weighted landmark feature, density / landmark_scale clipped to 0..1"""
+        return (np.minimum(density / self.landmark_scale, 1.0) * self.weights["landmarks"])[:, None]
 
     def __call__(self, test_annotation):
         labels = self.labels
@@ -490,7 +616,15 @@ class UnaryModel:
             test_appearance = self.pca.transform(test_pixels) * self.pca_scale
         else:
             test_appearance = np.zeros((len(test), 0))
-        test_feats = np.hstack([self._geometry(test), test_appearance])
+        if self.use_landmarks:
+            density = landmark_density(test_annotation)
+            if density is None:
+                raise ValueError("the unary model uses landmark counts (the training pages have \"landmarks\"), "
+                                 "but the test annotation has no \"landmarks\"")
+            test_landmarks = self._landmark_feature(density)
+        else:
+            test_landmarks = np.zeros((len(test), 0))
+        test_feats = np.hstack([self._geometry(test), test_appearance, test_landmarks])
 
         dist, neighbours = self.nn.kneighbors(test_feats)  # shape (n_test, n_neighbours), sorted by distance
 
