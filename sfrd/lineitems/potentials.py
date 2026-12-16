@@ -34,9 +34,10 @@ from scipy.stats import gaussian_kde
 BACKGROUND_LABEL = "background"
 
 # multiplier weights for the k-NN features in unary_potential()
-# x, y, w, h are relative to page size. Appearance features have roughly unit scale: HoG vectors are block normalized,
+# x0, y0 (top left corner), x1, y1 (bottom right corner) and w, h (width and height) are relative to page size.
+# Appearance features have roughly unit scale: HoG vectors are block normalized,
 # PCA features are whitened and then globally rescaled to unit total variance. Only the weight of the chosen appearance mode is used.
-# y is weighted down because line item rows move vertically (the table can also start at a different height on
+# y0, y1 could be weighted down because line item rows move vertically (the table can also start at a different height on
 # different pages). Position differences are ~0.01-0.1, so appearance weights are small.
 # Defaults were chosen on raw VRDU ad-buy form pages (tokens, default crop window, label_balance 0.5;
 # the PCA weight was chosen without label balance)
@@ -44,7 +45,7 @@ BACKGROUND_LABEL = "background"
 # the box area (see landmark_density()), scaled to 0..1. Many landmarks inside a box mean that it is printed template
 # content, i.e. likely background. Its weight is not tuned yet. The feature is only used when every training
 # annotation has "landmarks".
-DEFAULT_KNN_WEIGHTS = {"x": 1.0, "y": 1.0, "w": 1.0, "h": 1.0, "hog": 0.4, "pca": 0.1, "landmarks": 1.0}
+DEFAULT_KNN_WEIGHTS = {"x0": 1.0, "y0": 1.0, "x1": 1.0, "y1": 1.0, "w": 1.0, "h": 1.0, "hog": 0.4, "pca": 0.1, "landmarks": 1.0}
 
 # percentile of the training boxes' landmark densities that is mapped to 1 by the landmark feature (larger ones clip)
 LANDMARK_SCALE_PERCENTILE = 95
@@ -492,7 +493,7 @@ def unary_potential(test_annotation, pooled_training_annotations, k=3, weights=N
     """
     Calculate unary potential for different possible labels of bounding boxes in test_annotation based on k-NN to the training annotation
 
-    k-NN features: top left location (x, y), width and height (w, h) and appearance of a fixed size image crop around
+    k-NN features: top left corner (x0, y0), bottom right corner (x1, y1), width and height (w, h) and appearance of a fixed size image crop around
     the box (see box_crop()), each multiplied by its weight (weights overrides DEFAULT_KNN_WEIGHTS key by key).
     If every training annotation has "landmarks" (stable visual features of the root template, see
     landmark_counts()) and weights["landmarks"] > 0, the number of landmarks inside the box divided by the box area
@@ -532,6 +533,10 @@ class UnaryModel:
                  label_balance=1.0):
         if label_balance < 0:
             raise ValueError(f"label_balance must be >= 0, got {label_balance}")
+        unknown = set(weights or {}) - set(DEFAULT_KNN_WEIGHTS)
+        if unknown:
+            raise ValueError(f"unknown k-NN weight keys {sorted(unknown)}, use {sorted(DEFAULT_KNN_WEIGHTS)} "
+                             "(the geometry features are x0, y0, x1, y1, w, h; x, y are now x0, y0)")
         self.weights = weights = {**DEFAULT_KNN_WEIGHTS, **(weights or {})}
         self.labels = labels = label_list(pooled_training_annotations)
         self.crop_box, self.crop_size, self.hog_cell, self.smoothing = crop_box, crop_size, hog_cell, smoothing
@@ -594,7 +599,9 @@ class UnaryModel:
 
     def _geometry(self, boxes):
         w = self.weights
-        return np.array([[box["x"] * w["x"], box["y"] * w["y"], box["w"] * w["w"], box["h"] * w["h"]]
+        return np.array([[box["x"] * w["x0"], box["y"] * w["y0"],
+                          (box["x"] + box["w"]) * w["x1"], (box["y"] + box["h"]) * w["y1"],
+                          box["w"] * w["w"], box["h"] * w["h"]]
                          for _, box in boxes])
 
     def _landmark_feature(self, density):
