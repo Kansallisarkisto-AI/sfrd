@@ -25,7 +25,7 @@ dependencies = [
   "highspy",
   "nafrec",
   "conjugate-models",
-  "fasttext-modern",
+  "staticvectors",
   "lightgbm>=4"
 ]
 requires-python = ">=3.12"

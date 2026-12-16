@@ -16,8 +16,9 @@
 # k is capped by the number of training boxes, HoG appearance features need no fitting,
 # and PCA appearance features are replaced with HoG (with a warning) when there are too few training boxes.
 #
-# The k-NN unary potential is refined by a LightGBM GBDT that starts from the k-NN (init_score), on token
-# shape and fastText features (fasttext-modern) of each box and its nearest left and top neighbours, see UnaryModel.
+# The k-NN unary potential is refined by a LightGBM GBDT that starts from the k-NN (init_score), on text, layout,
+# k-NN context and template text features of each box and its neighbours (word vectors: fastText vectors via
+# staticvectors), see UnaryModel and GBDT_FEATURE_GROUPS.
 # Boxes may have a "text" (missing text counts as empty).
 
 import os
@@ -55,24 +56,23 @@ DEFAULT_KNN_WEIGHTS = {"x": 1.0, "y": 1.0, "w": 1.0, "h": 1.0, "hog": 0.4, "pca"
 #                          by min_delta for this many rounds, None turns early stopping off
 #   validation_fraction: share of the training pages held out for early stopping (of the boxes, with one page)
 # objective and num_class are set from the labels.
-DEFAULT_GBDT_PARAMS = {"num_boost_round": 500, "learning_rate": 0.1, "num_leaves": 7, "min_data_in_leaf": 20,
+# A smaller learning rate with more patience than LightGBM's usual settings: with the default 0.1 / 10 the
+# refinement stopped after ~12 rounds on noisy held out pages, 0.05 / 30 runs ~40 rounds with a lower held out loss.
+DEFAULT_GBDT_PARAMS = {"num_boost_round": 500, "learning_rate": 0.05, "num_leaves": 7, "min_data_in_leaf": 20,
                        "feature_fraction": 0.8, "bagging_fraction": 0.8, "bagging_freq": 1, "seed": 0,
-                       "verbosity": -1, "early_stopping_rounds": 10, "min_delta": 1e-4, "validation_fraction": 0.2,
+                       "verbosity": -1, "early_stopping_rounds": 30, "min_delta": 1e-4, "validation_fraction": 0.2,
                        "lambda_l2": 1.0}
 
 # number of PCA components the fastText vectors are reduced to before the GBDT (fitted on the training boxes'
 # vectors), None keeps the full vectors
-DEFAULT_TEXT_COMPONENTS = 32
+DEFAULT_TEXT_COMPONENTS = None
 
-# environment variable with the fastText model (path of a .bin, or a language code to download) used when
+# environment variable with the word vector model (a staticvectors model folder or Hugging Face Hub id) used when
 # UnaryModel gets no fasttext_model
 FASTTEXT_MODEL_ENV = "SFRD_FASTTEXT_MODEL"
 
-# language of the pretrained Common Crawl fastText model downloaded when there is no other model (see load_fasttext())
-DEFAULT_FASTTEXT_LANG = "en"
-
-# environment variable with the folder of downloaded fastText models (see fasttext_cache_dir())
-FASTTEXT_DIR_ENV = "SFRD_FASTTEXT_DIR"
+# staticvectors model used when there is no other model: quantized fastText wiki-news-300d-1M-subword vectors
+DEFAULT_STATICVECTORS_MODEL = "neuml/fasttext-quantized"
 
 # prior std of line item offsets [dx, dy] relative to page size, used when a pair has few samples.
 # x: median spread of pairs with >= 5 samples in VRDU ad-buy forms (~0.015). y: spreads inside a row are tiny,
@@ -419,76 +419,73 @@ def class_balance_weights(train_labels, labels, label_balance):
     return w / w.mean()
 
 
-def fasttext_cache_dir():
-    """Folder of downloaded fastText models: $SFRD_FASTTEXT_DIR, else $XDG_CACHE_HOME/sfrd/fasttext (~/.cache)"""
-    directory = os.environ.get(FASTTEXT_DIR_ENV)
-    if directory:
-        return directory
-    cache = os.environ.get("XDG_CACHE_HOME") or os.path.join(os.path.expanduser("~"), ".cache")
-    return os.path.join(cache, "sfrd", "fasttext")
-
-
-def download_fasttext(lang=DEFAULT_FASTTEXT_LANG, directory=None):
+class StaticVectorsText:
     """
-    Path of the pretrained Common Crawl fastText model of a language (cc.<lang>.300.bin, see
-    https://fasttext.cc/docs/en/crawl-vectors.html), downloaded with fasttext.util.download_model() into directory
-    (default fasttext_cache_dir()) if it is not there yet. The English model is a ~4.5 GB download and ~7 GB on disk
-    and in memory. The download and unpacking happen in a .download subfolder and the model is moved into place only
-    when complete, so an interrupted download is never mistaken for a model (a finished .gz is reused).
+    fastText-style word and sentence vectors of a staticvectors model (https://github.com/neuml/staticvectors), e.g.
+    the quantized wiki-news-300d-1M-subword vectors. A word in the vocabulary gets its vector, an out of vocabulary
+    word the mean of its character n-grams that are in the vocabulary (as staticvectors' lookup()), and zeros if
+    none are (instead of staticvectors' random hash vector, which would be pure noise for the GBDT). A sentence vector
+    is the mean of the L2 normalized word vectors, as fastText's get_sentence_vector().
     """
-    import fasttext.util  # fasttext-modern
 
-    directory = fasttext_cache_dir() if directory is None else os.fspath(directory)
-    file_name = f"cc.{lang}.300.bin"
-    path = os.path.join(directory, file_name)
-    if os.path.isfile(path):
-        return path
-    work = os.path.join(directory, ".download")
-    os.makedirs(work, exist_ok=True)
-    partial = os.path.join(work, file_name)
-    if os.path.exists(partial):
-        os.remove(partial)  # left over from an interrupted unpacking
-    warnings.warn(f"downloading the fastText model {file_name} (several GB) into {directory}")
-    cwd = os.getcwd()
-    os.chdir(work)  # download_model() writes into the current folder
-    try:
-        fasttext.util.download_model(lang, if_exists="ignore")
-    finally:
-        os.chdir(cwd)
-    os.replace(partial, path)
-    os.remove(partial + ".gz")
-    return path
+    def __init__(self, model):
+        self.model = model
+        self.dim = int(model.config["dim"])
+        self._words = {}
+
+    def get_dimension(self):
+        return self.dim
+
+    def get_word_vector(self, word):
+        vector = self._words.get(word)
+        if vector is None:
+            m = self.model
+            if word in m.tokens:
+                ids = [m.tokens[word]]
+            else:
+                ids = [m.tokens[t] for t in m.tokenizer(word, m.config.get("minn", 3), m.config.get("maxn", 6))
+                       if t in m.tokens]
+            vector = (np.asarray(m.getvectors(np.array(ids)), dtype=np.float32).mean(axis=0) if ids
+                      else np.zeros(self.dim, dtype=np.float32))
+            self._words[word] = vector
+        return vector
+
+    def get_sentence_vector(self, text):
+        vectors = [self.get_word_vector(word) for word in text.split()]
+        if not vectors:
+            return np.zeros(self.dim, dtype=np.float32)
+        vectors = np.array(vectors)
+        norms = np.linalg.norm(vectors, axis=1, keepdims=True)
+        return (vectors / np.where(norms > 0, norms, 1)).mean(axis=0).astype(np.float32)
 
 
 def load_fasttext(model=None):
     """
-    fastText model for the GBDT text features:
-        None: the model in the environment variable FASTTEXT_MODEL_ENV (a path or a language code), else the
-              DEFAULT_FASTTEXT_LANG (English) Common Crawl model, downloaded once (see download_fasttext())
-        False: no model (the GBDT gets only the token shape features)
-        a language code such as "en" or "fi" that is not an existing file: that language's Common Crawl model,
-              downloaded once
-        a path: loaded with the fasttext-modern fork (import name fasttext, as upstream)
-        a loaded model: returned as is
+    Word vector model for the GBDT text features, loaded with staticvectors (see StaticVectorsText):
+        None: the model in the environment variable FASTTEXT_MODEL_ENV, else DEFAULT_STATICVECTORS_MODEL
+        False: no model (the GBDT gets only the token shape and layout features)
+        a path of a staticvectors model folder, or a Hugging Face Hub id (downloaded by staticvectors)
+        a loaded model (StaticVectorsText, a staticvectors.StaticVectors, or anything with get_dimension(),
+        get_word_vector() and get_sentence_vector()): used as is
     Loaded models are cached by path.
     """
     if model is False:
         return None
     if model is None:
-        model = os.environ.get(FASTTEXT_MODEL_ENV) or DEFAULT_FASTTEXT_LANG
+        model = os.environ.get(FASTTEXT_MODEL_ENV) or DEFAULT_STATICVECTORS_MODEL
     if not isinstance(model, (str, os.PathLike)):
-        return model
+        if hasattr(model, "get_word_vector"):
+            return model
+        return StaticVectorsText(model)
     path = os.fspath(model)
-    if not os.path.exists(path) and re.fullmatch(r"[a-z]{2,3}", path):
-        path = download_fasttext(path)
     if path not in _FASTTEXT_MODELS:
-        import fasttext  # fasttext-modern
+        from staticvectors import StaticVectors
 
-        _FASTTEXT_MODELS[path] = fasttext.load_model(path)
+        _FASTTEXT_MODELS[path] = StaticVectorsText(StaticVectors(path))
     return _FASTTEXT_MODELS[path]
 
 
-# loaded fastText models by path, fit_unary() is called several times with the same model (tokens and glued units)
+# loaded word vector models by path, fit_unary() is called several times with the same model (tokens and glued units)
 _FASTTEXT_MODELS = {}
 
 
@@ -537,6 +534,141 @@ def left_and_top_neighbours(boxes, image_shape, chunk=512):
     return left, top
 
 
+# feature groups of the GBDT refinement (see UnaryModel._gbdt_features()), DEFAULT_GBDT_FEATURES are the defaults:
+#   "shape":    token_shape() of the box and of its neighbours (left and top, as before, plus the line neighbours)
+#   "vectors":  word vectors (see load_fasttext()) of the box, of its left and of its top neighbour
+#   "layout":   position and size of the box in the template frame, gaps to its neighbours, its OCR text line
+#   "knn":      k-NN probabilities of the box (beside the init score), of its neighbours and the maximum over its line
+#   "template": the same text at the same place on the other training pages (printed template text recurs there,
+#               written content does not) and how it is labeled there, and how the text is labeled anywhere
+GBDT_FEATURE_GROUPS = ("shape", "vectors", "layout", "knn", "template")
+DEFAULT_GBDT_FEATURES = ("shape", "vectors", "layout", "knn", "template")
+
+# window (dx, dy) relative to page size in which the same text on another training page counts as the same place,
+# for the "template" features. Pages are aligned to the template, residual misalignment is around 0.01
+TEMPLATE_WINDOW = (0.05, 0.015)
+
+
+def box_arrays(boxes):
+    """x, y, w, h arrays (relative) of boxes"""
+    if not boxes:
+        return (np.zeros(0),) * 4
+    a = np.array([[box["x"], box["y"], box["w"], box["h"]] for box in boxes], dtype=float)
+    return a[:, 0], a[:, 1], a[:, 2], a[:, 3]
+
+
+def box_neighbours(boxes, image_shape, chunk=512):
+    """
+    Neighbours of every box: {"left", "top" (as left_and_top_neighbours()), "bottom" (nearest box whose vertical
+    center is below the box's bottom side), "prev", "next" (nearest box on the same text line to the left / right by
+    horizontal gap; same line = vertical overlap of at least half the smaller height)}: index arrays, -1 for none.
+    Also "line_count" (boxes on the line, the box included), "line_rank" (boxes on its line to its left),
+    "line_x0", "line_x1" (relative extent of the line).
+    """
+    n = len(boxes)
+    out = {key: np.full(n, -1) for key in ("left", "top", "bottom", "prev", "next")}
+    out.update(line_count=np.ones(n), line_rank=np.zeros(n), line_x0=np.zeros(n), line_x1=np.zeros(n))
+    if n == 0:
+        return out
+    out["left"], out["top"] = left_and_top_neighbours(boxes, image_shape, chunk)
+    H, W = image_shape[:2]
+    x, y, w, h = box_arrays(boxes)
+    cx, cy = (x + w / 2) * W, (y + h / 2) * H
+    out["line_x0"], out["line_x1"] = x.copy(), x + w
+    for start in range(0, n, chunk):
+        p = np.arange(start, min(start + chunk, n))
+        d = np.hypot(cx[None, :] - cx[p, None], cy[None, :] - cy[p, None])
+        dm = np.where((y + h / 2)[None, :] > (y + h)[p, None], d, np.inf)
+        q = np.argmin(dm, axis=1)
+        out["bottom"][p] = np.where(np.isfinite(dm[np.arange(len(p)), q]), q, -1)
+        overlap = np.minimum((y + h)[None, :], (y + h)[p, None]) - np.maximum(y[None, :], y[p, None])
+        same = overlap >= 0.5 * np.minimum(h[None, :], h[p, None])
+        same[np.arange(len(p)), p] = False
+        left_of = same & (x[None, :] < x[p, None])
+        right_of = same & (x[None, :] > x[p, None])
+        gap_prev = np.where(left_of, x[p, None] - (x + w)[None, :], np.inf)
+        gap_next = np.where(right_of, x[None, :] - (x + w)[p, None], np.inf)
+        for key, gap in (("prev", gap_prev), ("next", gap_next)):
+            q = np.argmin(gap, axis=1)
+            out[key][p] = np.where(np.isfinite(gap[np.arange(len(p)), q]), q, -1)
+        out["line_count"][p] = same.sum(axis=1) + 1
+        out["line_rank"][p] = left_of.sum(axis=1)
+        out["line_x0"][p] = np.minimum(x[p], np.where(same, x[None, :], np.inf).min(axis=1))
+        out["line_x1"][p] = np.maximum((x + w)[p], np.where(same, (x + w)[None, :], -np.inf).max(axis=1))
+    return out
+
+
+def normalized_text(text):
+    """Lowercase text with whitespace collapsed (key of the "template" features)"""
+    return " ".join(text.split()).lower()
+
+class TemplateTextIndex:
+    """
+    The training units by normalized text, for the "template" GBDT features of a unit with text t at center c:
+      - fraction of the (other) training pages with t within TEMPLATE_WINDOW of c (printed template text is on
+        nearly every page at the same place, written content rarely)
+      - log(1 + number of such matches), distance to the nearest unit with text t (in window units, capped at 3)
+      - label distribution of the matches (n_labels, smoothed towards uniform with one pseudo-count)
+      - fraction of the training pages with t anywhere, log(1 + count of t), label distribution of t anywhere
+    Training rows use the other training pages only (exclude_page), as a test page is not in the index.
+    """
+
+    def __init__(self, pages, label_index, n_labels, window=TEMPLATE_WINDOW):
+        self.n_labels, self.window, self.n_pages = n_labels, np.asarray(window, dtype=float), len(pages)
+        by_text = {}
+        for i, page in enumerate(pages):
+            x, y, w, h = box_arrays(page["boxes"])
+            for k, box in enumerate(page["boxes"]):
+                text = normalized_text(box.get("text", ""))
+                if text:
+                    by_text.setdefault(text, []).append((x[k] + w[k] / 2, y[k] + h[k] / 2,
+                                                         label_index[box["label"]], i))
+        self.by_text = {t: np.array(v, dtype=float) for t, v in by_text.items()}
+
+    @property
+    def n_features(self):
+        return 5 + 2 * self.n_labels
+
+    def features(self, boxes, exclude_page=None):
+        n, L = len(boxes), self.n_labels
+        out = np.zeros((n, self.n_features))
+        out[:, 2] = 3.0
+        out[:, 5:5 + L] = out[:, 5 + L:] = 1.0 / L
+        if n == 0:
+            return out
+        x, y, w, h = box_arrays(boxes)
+        cx, cy = x + w / 2, y + h / 2
+        other_pages = max(1, self.n_pages - (exclude_page is not None))
+        groups = {}
+        for k, box in enumerate(boxes):
+            text = normalized_text(box.get("text", ""))
+            if text in self.by_text:
+                groups.setdefault(text, []).append(k)
+        eye = np.eye(L)
+        for text, rows in groups.items():
+            data = self.by_text[text]
+            if exclude_page is not None:
+                data = data[data[:, 3] != exclude_page]
+            if not len(data):
+                continue
+            rows = np.array(rows)
+            dx = np.abs(cx[rows, None] - data[None, :, 0]) / self.window[0]
+            dy = np.abs(cy[rows, None] - data[None, :, 1]) / self.window[1]
+            near = (dx <= 1) & (dy <= 1)
+            labels = eye[data[:, 2].astype(int)]
+            page_ids, page_index = np.unique(data[:, 3], return_inverse=True)
+            near_pages = (near.astype(float) @ np.eye(len(page_ids))[page_index] > 0).sum(axis=1)
+            near_counts = near.astype(float) @ labels
+            out[rows, 0] = near_pages / other_pages
+            out[rows, 1] = np.log1p(near.sum(axis=1))
+            out[rows, 2] = np.minimum(np.hypot(dx, dy).min(axis=1), 3.0)
+            out[rows, 3] = len(page_ids) / other_pages
+            out[rows, 4] = np.log1p(len(data))
+            out[rows, 5:5 + L] = (near_counts + 1.0 / L) / (near_counts.sum(axis=1, keepdims=True) + 1)
+            out[rows, 5 + L:] = (labels.sum(axis=0) + 1.0 / L) / (len(data) + 1)
+        return out
+
+
 def validation_split(groups, validation_fraction, random_state=0):
     """
     (fit rows, validation rows) for GBDT early stopping, or None if there are fewer than two rows. Rows are split by
@@ -578,10 +710,10 @@ def scores_to_proba(raw, n_labels):
 def unary_potential(test_annotation, pooled_training_annotations, k=9, weights=None, appearance="pca",
                     crop_box=(0.3, 0.06), crop_size=(64, 16), hog_cell=8, pca_components=16, min_pca_samples=32,
                     smoothing=0.01, label_balance=0.5, refine=True, fasttext_model=None,
-                    text_components=DEFAULT_TEXT_COMPONENTS, gbdt_params=None):
+                    text_components=DEFAULT_TEXT_COMPONENTS, gbdt_params=None, gbdt_features=DEFAULT_GBDT_FEATURES):
     """
     Calculate unary potential for different possible labels of bounding boxes in test_annotation based on k-NN to the
-    training annotation, refined by gradient boosting on text features
+    training annotation, refined by gradient boosting on text, layout and context features
 
     k-NN features: top left location (x, y), width and height (w, h) and appearance of a fixed size image crop around
     the box (see box_crop()), each multiplied by its weight (weights overrides DEFAULT_KNN_WEIGHTS key by key).
@@ -595,15 +727,15 @@ def unary_potential(test_annotation, pooled_training_annotations, k=9, weights=N
                    are the sample weights of the GBDT refinement.
     refine: refine the k-NN probabilities with a LightGBM GBDT that starts from the k-NN (see UnaryModel).
             Needs at least two labels, otherwise the k-NN is used as is.
-    fasttext_model: fastText model for the GBDT word vector features (see load_fasttext()): a loaded model, a path
-                    of a .bin, a language code ("en") to download that language's Common Crawl model once, or None
-                    (default) for $SFRD_FASTTEXT_MODEL, else the English model, downloaded once into
-                    fasttext_cache_dir(). False: no word vectors, the GBDT gets only the token shape features.
+    fasttext_model: word vector model for the GBDT features, loaded with staticvectors (see load_fasttext()): a
+                    loaded model, a staticvectors model folder or Hugging Face Hub id, or None (default) for
+                    $SFRD_FASTTEXT_MODEL, else DEFAULT_STATICVECTORS_MODEL. False: no word vectors.
     text_components: reduce the fastText vectors to this many PCA components (fitted on the training boxes'
                      vectors) before the GBDT, None keeps the full vectors
     gbdt_params: LightGBM parameters, override DEFAULT_GBDT_PARAMS key by key. Early stopping is on by default
                  (early_stopping_rounds, validation_fraction, min_delta, on a split by training page, see UnaryModel),
                  early_stopping_rounds None turns it off
+    gbdt_features: feature groups of the GBDT (see GBDT_FEATURE_GROUPS)
 
     Returns: (U, labels) where U[p, a] is the log probability of box p having label labels[a], shape (n_boxes, n_labels)
     """
@@ -611,7 +743,7 @@ def unary_potential(test_annotation, pooled_training_annotations, k=9, weights=N
                      crop_size=crop_size, hog_cell=hog_cell, pca_components=pca_components,
                      min_pca_samples=min_pca_samples, smoothing=smoothing, label_balance=label_balance,
                      refine=refine, fasttext_model=fasttext_model, text_components=text_components,
-                     gbdt_params=gbdt_params)(test_annotation)
+                     gbdt_params=gbdt_params, gbdt_features=gbdt_features)(test_annotation)
 
 
 def fit_unary(pooled_training_annotations, **kwargs):
@@ -628,12 +760,16 @@ class UnaryModel:
     Fitted unary potential, see fit_unary()
 
     The k-NN label probabilities are refined by a LightGBM GBDT whose init_score is the k-NN (init_scores()): the
-    GBDT starts from the k-NN log probabilities and its trees add corrections learned from text features of
-    each box, of the nearest box to its left and of the nearest box on top of it (see left_and_top_neighbours()).
-    The features of each of the three boxes are the token shape (token_shape()) and the fastText vector of its text
-    (word vector, sentence vector for units with whitespace), by default reduced to text_components dimensions with
-    a PCA fitted on the training boxes' vectors; the two neighbours also get a 0/1 present flag (absent neighbours
-    are all zeros).
+    GBDT starts from the k-NN log probabilities and its trees add corrections learned from features of each box and
+    of its neighbours (see box_neighbours(): nearest box to the left, on top, below, and the previous and next box
+    on its text line), in the groups of GBDT_FEATURE_GROUPS (gbdt_features selects them, DEFAULT_GBDT_FEATURES by
+    default): token shape, word vectors (fastText vectors via staticvectors, word vector or the mean of normalized
+    word vectors for units with whitespace, optionally reduced to text_components dimensions with a PCA fitted on
+    the training boxes' vectors; of the box and its left and top neighbours), layout, the k-NN
+    probabilities of the box, its neighbours and its line, and the template text statistics of TemplateTextIndex.
+    Absent neighbours get all zeros, with a 0/1 present flag per neighbour.
+    Training rows are built as a test page would be: the k-NN probabilities are out of fold (below), and the
+    template text statistics of a training page leave the page itself out.
     Early stopping: validation_fraction of the training pages (of the boxes, with one training page) is held out
     with their k-NN init scores, and boosting stops when the weighted validation log loss has not improved by
     min_delta for early_stopping_rounds rounds; prediction uses the best round. The GBDT is fitted on the rest,
@@ -646,13 +782,17 @@ class UnaryModel:
     def __init__(self, pooled_training_annotations, k=9, weights=None, appearance="pca", crop_box=(0.3, 0.06),
                  crop_size=(64, 16), hog_cell=8, pca_components=16, min_pca_samples=32, smoothing=0.01,
                  label_balance=0.5, refine=True, fasttext_model=None, text_components=DEFAULT_TEXT_COMPONENTS,
-                 gbdt_params=None):
+                 gbdt_params=None, gbdt_features=DEFAULT_GBDT_FEATURES):
         if label_balance < 0:
             raise ValueError(f"label_balance must be >= 0, got {label_balance}")
         if text_components is not None and text_components < 1:
             raise ValueError(f"text_components must be None or >= 1, got {text_components}")
         gbdt_params = {**DEFAULT_GBDT_PARAMS, **(gbdt_params or {})}
         self.text_components = text_components
+        unknown = set(gbdt_features) - set(GBDT_FEATURE_GROUPS)
+        if unknown:
+            raise ValueError(f"unknown GBDT feature groups {sorted(unknown)}, use some of {GBDT_FEATURE_GROUPS}")
+        self.gbdt_features = tuple(gbdt_features)
         self.weights = weights = {**DEFAULT_KNN_WEIGHTS, **(weights or {})}
         self.labels = labels = label_list(pooled_training_annotations)
         self.crop_box, self.crop_size, self.hog_cell, self.smoothing = crop_box, crop_size, hog_cell, smoothing
@@ -758,7 +898,12 @@ class UnaryModel:
             proba = (proba + self.smoothing) / (1 + len(self.labels) * self.smoothing)
         return proba
 
-    def _fit_gbdt(self, pooled_training_annotations, train_feats, train_page, fasttext_model, gbdt_params):
+    def _fit_gbdt(self, pooled_training_annotations, train_feats, train_page, fasttext_model, gbdt_params,
+                  knn_proba=None):
+        """
+        Fit the GBDT refinement. knn_proba: the out of fold k-NN probabilities of the training boxes, if already
+        computed (otherwise _out_of_fold_proba(train_feats, train_page))
+        """
         params = dict(gbdt_params)
         num_boost_round = params.pop("num_boost_round", 100)
         early_stopping_rounds = params.pop("early_stopping_rounds", None)
@@ -770,22 +915,32 @@ class UnaryModel:
         else:
             params.update(objective="multiclass", num_class=n_labels)
 
-        self.fasttext = load_fasttext(fasttext_model)
-        if self.fasttext is None:
+        self.fasttext = load_fasttext(fasttext_model) if "vectors" in self.gbdt_features else None
+        if self.fasttext is None and "vectors" in self.gbdt_features:
             warnings.warn(f"no fastText model (fasttext_model or ${FASTTEXT_MODEL_ENV}), the GBDT refinement of the "
                           "unary potential uses token shape features only")
         self._text_vectors = {}
         self.text_pca = None
-        if self.fasttext is not None and self.text_components is not None:
+        if "vectors" not in self.gbdt_features:
+            self.fasttext = None
+        elif self.fasttext is not None and self.text_components is not None:
             vectors = np.array([self._text_vector(box.get("text", ""))
                                 for ann in pooled_training_annotations for box in ann["boxes"]])
             n_components = min(self.text_components, *vectors.shape)
             # seeded: with many vectors sklearn picks the randomized SVD solver
             self.text_pca = PCA(n_components=n_components, random_state=0).fit(vectors)
 
-        X = np.vstack([self._text_features(ann) for ann in pooled_training_annotations])
+        if knn_proba is None:
+            knn_proba = self._out_of_fold_proba(train_feats, train_page)
+        self.template_index = None
+        if "template" in self.gbdt_features:
+            label_index = {label: a for a, label in enumerate(self.labels)}
+            self.template_index = TemplateTextIndex(pooled_training_annotations, label_index, n_labels)
+        # every training page with its own out of fold k-NN probabilities, and without itself in the template index
+        X = np.vstack([self._gbdt_features(ann, knn_proba[train_page == i], exclude_page=i)
+                       for i, ann in enumerate(pooled_training_annotations)])
         y, w = self.train_label_index, self.train_weight
-        init = init_scores(self._out_of_fold_proba(train_feats, train_page))
+        init = init_scores(knn_proba)
 
         split = None
         if early_stopping_rounds is not None:
@@ -819,23 +974,60 @@ class UnaryModel:
             self._text_vectors[text] = vector
         return vector
 
-    def _text_features(self, annotation):
+    def _gbdt_features(self, annotation, knn_proba, exclude_page=None):
         """
-        GBDT features of every box of the page: shape and (reduced) fastText vector of the box, of the nearest box
-        to its left and of the nearest box on top, the neighbours with a present flag
+        GBDT features of every box of the page (see GBDT_FEATURE_GROUPS for the groups, self.gbdt_features for the
+        ones used). knn_proba: the k-NN probabilities of the boxes (out of fold for training pages).
+        exclude_page: index of the page among the training pages, left out of the template index (None for a test
+        page). Neighbours (see box_neighbours()) that are absent get all zeros and a 0 present flag.
         """
         boxes = annotation["boxes"]
+        n, groups = len(boxes), self.gbdt_features
         texts = [box.get("text", "") for box in boxes]
-        shape = np.array([token_shape(text) for text in texts]).reshape(len(boxes), -1)
-        vectors = np.array([self._text_vector(text) for text in texts]).reshape(len(boxes), -1)
-        if self.text_pca is not None and len(boxes):
-            vectors = self.text_pca.transform(vectors)
-        own = np.hstack([shape, vectors]).astype(np.float32)
-        left, top = left_and_top_neighbours(boxes, annotation["image"].shape)
-        parts = [own]
-        for neighbour in (left, top):
-            present = neighbour >= 0
-            parts += [present[:, None].astype(np.float32), own[np.maximum(neighbour, 0)] * present[:, None]]
+        nb = box_neighbours(boxes, annotation["image"].shape)
+        context = ("left", "top", "prev", "next", "bottom")
+
+        def with_neighbours(own, which=context):
+            parts = [own]
+            for key in which:
+                present = nb[key] >= 0
+                parts += [own[np.maximum(nb[key], 0)] * present[:, None]]
+            return parts
+
+        parts = [np.stack([nb[key] >= 0 for key in context], axis=1).astype(np.float32).reshape(n, -1)]
+        if "shape" in groups:
+            parts += with_neighbours(np.array([token_shape(text) for text in texts]).reshape(n, -1))
+        if "vectors" in groups and self.fasttext is not None:
+            vectors = np.array([self._text_vector(text) for text in texts]).reshape(n, -1)
+            if self.text_pca is not None and n:
+                vectors = self.text_pca.transform(vectors)
+            parts += with_neighbours(vectors, ("left", "top"))
+        if "layout" in groups:
+            x, y, w, h = box_arrays(boxes)
+            gaps = []
+            for key, gap in (("prev", lambda q: x - (x[q] + w[q])), ("next", lambda q: x[q] - (x + w)),
+                             ("top", lambda q: y - (y[q] + h[q])), ("bottom", lambda q: y[q] - (y + h))):
+                q = np.maximum(nb[key], 0)
+                gaps.append(np.where(nb[key] >= 0, gap(q), 1.0))
+            parts.append(np.stack([x, y, w, h, x + w / 2, y + h / 2, *gaps, nb["line_count"], nb["line_rank"],
+                                   nb["line_x0"], nb["line_x1"], x - nb["line_x0"], nb["line_x1"] - (x + w)],
+                                  axis=1).reshape(n, -1))
+        if "knn" in groups:
+            proba = np.asarray(knn_proba, dtype=float).reshape(n, -1)
+            parts += with_neighbours(proba)
+            # the most probable k-NN label probabilities over the box's text line (a field value is often on the
+            # line of its printed key, or the whole line is one field)
+            line_max = proba.copy()
+            for key in ("prev", "next"):
+                q, steps = nb[key].copy(), 0
+                while steps < 8 and (q >= 0).any():
+                    has = q >= 0
+                    line_max[has] = np.maximum(line_max[has], proba[q[has]])
+                    q[has] = nb[key][q[has]]
+                    steps += 1
+            parts.append(line_max)
+        if "template" in groups and self.template_index is not None:
+            parts += with_neighbours(self.template_index.features(boxes, exclude_page), ("left", "top", "prev"))
         return np.hstack(parts).astype(np.float32)
 
     def __call__(self, test_annotation):
@@ -857,12 +1049,18 @@ class UnaryModel:
 
         dist, neighbours = self.nn.kneighbors(test_feats)  # shape (n_test, n_neighbours), sorted by distance
         U = self._vote(dist, neighbours)
+        return np.log(self.refine(test_annotation, U)), labels
 
-        if self.gbdt is not None:
-            # the GBDT starts from the k-NN probabilities (its init score) and adds its trees' corrections, up to the
-            # best round of early stopping (all rounds without it)
-            raw = self.gbdt.predict(self._text_features(test_annotation), raw_score=True,
-                                    num_iteration=self.gbdt.best_iteration or None)
-            U = scores_to_proba(np.reshape(raw, init_scores(U).shape) + init_scores(U), len(labels))
-            U = (U + self.smoothing) / (1 + len(labels) * self.smoothing)
-        return np.log(U), labels
+    def refine(self, test_annotation, U):
+        """
+        GBDT refinement of the k-NN probabilities U (n_boxes, n_labels) of the boxes of test_annotation, U as is
+        without a GBDT. The GBDT starts from the k-NN probabilities (its init score) and adds its trees' corrections,
+        up to the best round of early stopping (all rounds without it).
+        """
+        if self.gbdt is None or not len(U):
+            return U
+        labels = self.labels
+        raw = self.gbdt.predict(self._gbdt_features(test_annotation, U), raw_score=True,
+                                num_iteration=self.gbdt.best_iteration or None)
+        U = scores_to_proba(np.reshape(raw, init_scores(U).shape) + init_scores(U), len(labels))
+        return (U + self.smoothing) / (1 + len(labels) * self.smoothing)
