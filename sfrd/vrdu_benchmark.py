@@ -1122,8 +1122,8 @@ def main():
                              "full --skip_penalty (0 = raw training fractions)")
     parser.add_argument("--landmark_weight", type=float, default=DEFAULT_KNN_WEIGHTS["landmarks"],
                         help="k-NN weight of the unary feature: number of stable visual features (alignment landmarks "
-                             "of the root) inside the unit per unit area, scaled to 0..1 (0 = off). Alignments saved before the "
-                             "feature (--reuse_alignment) have no landmarks, the feature is then off")
+                             "of the root) inside the unit per unit area, scaled to 0..1 (0 = off).")
+    
     args = parser.parse_args()
 
     if args.config:
