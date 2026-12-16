@@ -489,7 +489,7 @@ def landmark_density(annotation, min_area=MIN_LANDMARK_AREA):
 
 def unary_potential(test_annotation, pooled_training_annotations, k=3, weights=None, appearance="pca",
                     crop_box=(0.3, 0.06), crop_size=(64, 16), hog_cell=8, pca_components=16, min_pca_samples=32,
-                    smoothing=0.01, label_balance=1.0):
+                    smoothing=0.01, label_balance=0.0):
     """
     Calculate unary potential for different possible labels of bounding boxes in test_annotation based on k-NN to the training annotation
 
@@ -530,7 +530,7 @@ class UnaryModel:
 
     def __init__(self, pooled_training_annotations, k=3, weights=None, appearance="pca", crop_box=(0.3, 0.06),
                  crop_size=(64, 16), hog_cell=8, pca_components=16, min_pca_samples=32, smoothing=0.01,
-                 label_balance=1.0):
+                 label_balance=0.0):
         if label_balance < 0:
             raise ValueError(f"label_balance must be >= 0, got {label_balance}")
         unknown = set(weights or {}) - set(DEFAULT_KNN_WEIGHTS)
