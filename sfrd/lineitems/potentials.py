@@ -65,7 +65,7 @@ DEFAULT_GBDT_PARAMS = {"num_boost_round": 500, "learning_rate": 0.05, "num_leave
 
 # number of PCA components the fastText vectors are reduced to before the GBDT (fitted on the training boxes'
 # vectors), None keeps the full vectors
-DEFAULT_TEXT_COMPONENTS = None
+DEFAULT_TEXT_COMPONENTS = 32
 
 # environment variable with the word vector model (a staticvectors model folder or Hugging Face Hub id) used when
 # UnaryModel gets no fasttext_model
