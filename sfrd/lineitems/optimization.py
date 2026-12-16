@@ -199,7 +199,7 @@ def fit_model(unary_potentials, pairwise_potentials, unary_weight=1.0, pairwise_
     h.setOptionValue("output_flag", False)
     #h.setOptionValue("parallel", "on")
     #h.setOptionValue("threads", 16)
-    h.setOptionValue("mip_rel_gap", 0.01)  # solve to 1% gap
+    h.setOptionValue("mip_rel_gap", 0.0001)  # solve to 0.01% gap
     if time_limit is not None:
         h.setOptionValue("time_limit", float(time_limit))
 
