@@ -24,7 +24,8 @@ dependencies = [
   "scipy",
   "highspy",
   "nafrec",
-  "conjugate-models"
+  "conjugate-models",
+  "fasttext-modern"
 ]
 requires-python = ">=3.12"
 authors = [
