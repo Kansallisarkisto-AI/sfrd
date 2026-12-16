@@ -385,7 +385,7 @@ def class_balance_weights(train_labels, labels, label_balance):
     return w / w.mean()
 
 
-def unary_potential(test_annotation, pooled_training_annotations, k=24, weights=None, appearance="pca",
+def unary_potential(test_annotation, pooled_training_annotations, k=3, weights=None, appearance="pca",
                     crop_box=(0.3, 0.06), crop_size=(64, 16), hog_cell=8, pca_components=16, min_pca_samples=32,
                     smoothing=0.01, label_balance=1.0):
     """
@@ -421,7 +421,7 @@ def fit_unary(pooled_training_annotations, **kwargs):
 class UnaryModel:
     """Fitted unary potential, see fit_unary()"""
 
-    def __init__(self, pooled_training_annotations, k=24, weights=None, appearance="pca", crop_box=(0.3, 0.06),
+    def __init__(self, pooled_training_annotations, k=3, weights=None, appearance="pca", crop_box=(0.3, 0.06),
                  crop_size=(64, 16), hog_cell=8, pca_components=16, min_pca_samples=32, smoothing=0.01,
                  label_balance=1.0):
         if label_balance < 0:
