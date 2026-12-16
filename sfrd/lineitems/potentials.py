@@ -55,13 +55,14 @@ DEFAULT_KNN_WEIGHTS = {"x": 1.0, "y": 1.0, "w": 1.0, "h": 1.0, "hog": 0.4, "pca"
 #                          by min_delta for this many rounds, None turns early stopping off
 #   validation_fraction: share of the training pages held out for early stopping (of the boxes, with one page)
 # objective and num_class are set from the labels.
-DEFAULT_GBDT_PARAMS = {"num_boost_round": 500, "learning_rate": 0.1, "num_leaves": 15, "min_data_in_leaf": 20,
+DEFAULT_GBDT_PARAMS = {"num_boost_round": 500, "learning_rate": 0.1, "num_leaves": 7, "min_data_in_leaf": 20,
                        "feature_fraction": 0.8, "bagging_fraction": 0.8, "bagging_freq": 1, "seed": 0,
-                       "verbosity": -1, "early_stopping_rounds": 10, "min_delta": 1e-4, "validation_fraction": 0.2}
+                       "verbosity": -1, "early_stopping_rounds": 10, "min_delta": 1e-4, "validation_fraction": 0.2,
+                       "lambda_l2": 1.0}
 
 # number of PCA components the fastText vectors are reduced to before the GBDT (fitted on the training boxes'
 # vectors), None keeps the full vectors
-DEFAULT_TEXT_COMPONENTS = 8
+DEFAULT_TEXT_COMPONENTS = 32
 
 # environment variable with the fastText model (path of a .bin, or a language code to download) used when
 # UnaryModel gets no fasttext_model
