@@ -45,7 +45,7 @@ BACKGROUND_LABEL = "background"
 # the box area (see landmark_density()), scaled to 0..1. Many landmarks inside a box mean that it is printed template
 # content, i.e. likely background. Its weight is not tuned yet. The feature is only used when every training
 # annotation has "landmarks".
-DEFAULT_KNN_WEIGHTS = {"x0": 1.0, "y0": 1.0, "x1": 1.0, "y1": 1.0, "w": 0.25, "h": 0.25, "hog": 0.4, "pca": 0.1, "landmarks": 1.0}
+DEFAULT_KNN_WEIGHTS = {"x0": 1.0, "y0": 1.0, "x1": 1.0, "y1": 1.0, "w": 0.25, "h": 0.25, "hog": 0.4, "pca": 0.1, "landmarks": 0.1}
 
 # percentile of the training boxes' landmark densities that is mapped to 1 by the landmark feature (larger ones clip)
 LANDMARK_SCALE_PERCENTILE = 95
