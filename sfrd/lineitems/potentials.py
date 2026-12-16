@@ -574,9 +574,9 @@ def scores_to_proba(raw, n_labels):
     return e / e.sum(axis=1, keepdims=True)
 
 
-def unary_potential(test_annotation, pooled_training_annotations, k=3, weights=None, appearance="pca",
+def unary_potential(test_annotation, pooled_training_annotations, k=9, weights=None, appearance="pca",
                     crop_box=(0.3, 0.06), crop_size=(64, 16), hog_cell=8, pca_components=16, min_pca_samples=32,
-                    smoothing=0.01, label_balance=1.0, refine=True, fasttext_model=None,
+                    smoothing=0.01, label_balance=0.5, refine=True, fasttext_model=None,
                     text_components=DEFAULT_TEXT_COMPONENTS, gbdt_params=None):
     """
     Calculate unary potential for different possible labels of bounding boxes in test_annotation based on k-NN to the
@@ -642,9 +642,9 @@ class UnaryModel:
     page itself. Without that, every training box is its own exact match and the GBDT would learn nothing.
     """
 
-    def __init__(self, pooled_training_annotations, k=3, weights=None, appearance="pca", crop_box=(0.3, 0.06),
+    def __init__(self, pooled_training_annotations, k=9, weights=None, appearance="pca", crop_box=(0.3, 0.06),
                  crop_size=(64, 16), hog_cell=8, pca_components=16, min_pca_samples=32, smoothing=0.01,
-                 label_balance=1.0, refine=True, fasttext_model=None, text_components=DEFAULT_TEXT_COMPONENTS,
+                 label_balance=0.5, refine=True, fasttext_model=None, text_components=DEFAULT_TEXT_COMPONENTS,
                  gbdt_params=None):
         if label_balance < 0:
             raise ValueError(f"label_balance must be >= 0, got {label_balance}")
