@@ -16,22 +16,20 @@
 # k is capped by the number of training boxes, HoG appearance features need no fitting,
 # and PCA appearance features are replaced with HoG (with a warning) when there are too few training boxes.
 #
-# The k-NN unary potential is refined by a GradientBoostingClassifier with the k-NN as its init estimator, on token
+# The k-NN unary potential is refined by a LightGBM GBDT that starts from the k-NN (init_score), on token
 # shape and fastText features (fasttext-modern) of each box and its nearest left and top neighbours, see UnaryModel.
 # Boxes may have a "text" (missing text counts as empty).
 
 import os
 import re
 import warnings
-from contextlib import contextmanager
 
 import cv2
 import numpy as np
 from conjugate.distributions import NormalInverseGamma, StudentT
+import lightgbm as lgb
 from conjugate.models import normal, normal_predictive
-from sklearn.base import BaseEstimator, ClassifierMixin
 from sklearn.decomposition import PCA
-from sklearn.ensemble import GradientBoostingClassifier
 from sklearn.model_selection import GroupShuffleSplit, ShuffleSplit
 from sklearn.neighbors import NearestNeighbors
 
@@ -50,15 +48,16 @@ BACKGROUND_LABEL = "background"
 # the PCA weight was chosen without label balance)
 DEFAULT_KNN_WEIGHTS = {"x": 1.0, "y": 1.0, "w": 1.0, "h": 1.0, "hog": 0.4, "pca": 0.1}
 
-# GradientBoostingClassifier parameters of the refinement of the k-NN unary potential (see UnaryModel). The
-# multiclass GBDT grows one tree per label per stage, so splits look at a random sqrt-sized subset of the features
-# and every tree at half of the boxes to keep fitting time reasonable.
-# n_estimators is an upper bound: n_iter_no_change, validation_fraction and tol are the early stopping parameters
-# with the same meaning as in GradientBoostingClassifier, but UnaryModel does the stopping itself, on a validation
-# split by training page (see UnaryModel._fit_gbdt()). n_iter_no_change None turns early stopping off.
-DEFAULT_GBDT_PARAMS = {"n_estimators": 500, "learning_rate": 0.1, "max_depth": 3, "subsample": 0.5,
-                       "max_features": "sqrt", "random_state": 0,
-                       "n_iter_no_change": 10, "validation_fraction": 0.2, "tol": 1e-4}
+# LightGBM parameters of the refinement of the k-NN unary potential (see UnaryModel), passed to lightgbm.train().
+# Besides LightGBM's own parameters (https://lightgbm.readthedocs.io/en/latest/Parameters.html):
+#   num_boost_round: upper bound of the boosting rounds
+#   early_stopping_rounds: stop when the validation multi_logloss (binary_logloss with two labels) has not improved
+#                          by min_delta for this many rounds, None turns early stopping off
+#   validation_fraction: share of the training pages held out for early stopping (of the boxes, with one page)
+# objective and num_class are set from the labels.
+DEFAULT_GBDT_PARAMS = {"num_boost_round": 500, "learning_rate": 0.1, "num_leaves": 15, "min_data_in_leaf": 20,
+                       "feature_fraction": 0.8, "bagging_fraction": 0.8, "bagging_freq": 1, "seed": 0,
+                       "verbosity": -1, "early_stopping_rounds": 10, "min_delta": 1e-4, "validation_fraction": 0.2}
 
 # number of PCA components the fastText vectors are reduced to before the GBDT (fitted on the training boxes'
 # vectors), None keeps the full vectors
@@ -537,102 +536,42 @@ def left_and_top_neighbours(boxes, image_shape, chunk=512):
     return left, top
 
 
-class KnnInit(ClassifierMixin, BaseEstimator):
+def validation_split(groups, validation_fraction, random_state=0):
     """
-    init estimator of the GradientBoostingClassifier in UnaryModel: the k-NN label probabilities, so that the GBDT
-    fits corrections to the k-NN prediction instead of starting from the label priors.
-
-    GradientBoostingClassifier calls init.fit(X, y) and init.predict_proba(X) with its own feature matrix (token
-    shape and fastText features), while the k-NN works on other features (geometry and appearance) and, on the
-    training boxes, must leave out the box's own page. So UnaryModel computes the k-NN probabilities of the rows and
-    hands them over with queued(proba) around every GBDT fit and predict; predict_proba returns them and only uses
-    X to check that the rows match. Not thread safe: one queue per model.
-    """
-
-    def __init__(self, n_labels=2):
-        self.n_labels = n_labels
-
-    def fit(self, X, y, sample_weight=None):
-        # the k-NN index is fitted by UnaryModel, the GBDT encodes y as label indices 0..n_labels - 1
-        self.classes_ = np.arange(self.n_labels)
-        return self
-
-    @contextmanager
-    def queued(self, proba):
-        """k-NN probabilities (n_rows, n_labels) of the rows of the next GBDT fit or predict"""
-        self.proba_ = np.asarray(proba, dtype=float)
-        try:
-            yield self
-        finally:
-            del self.proba_
-
-    def predict_proba(self, X):
-        proba = getattr(self, "proba_", None)
-        if proba is None:
-            raise RuntimeError("KnnInit.predict_proba() called without queued k-NN probabilities")
-        if len(proba) != X.shape[0]:
-            raise RuntimeError(f"KnnInit has k-NN probabilities of {len(proba)} rows, got {X.shape[0]} rows")
-        return proba
-
-
-def validation_split(y, groups, n_labels, validation_fraction, random_state=0, tries=10):
-    """
-    (fit rows, validation rows) for GBDT early stopping, or None if there is no usable split. Rows are split by
+    (fit rows, validation rows) for GBDT early stopping, or None if there are fewer than two rows. Rows are split by
     group (training page) when there are at least two pages, because boxes of one page are much more alike than boxes
-    of different pages (a test page is a new page), otherwise by row. The fit rows must have every label, since the
-    GBDT's label axis comes from them: up to `tries` random splits are tried, page splits before row splits.
+    of different pages (a test page is a new page), otherwise by row.
     """
-    n = len(y)
-    candidates = []
+    n = len(groups)
+    if n < 2:
+        return None
     if len(np.unique(groups)) >= 2:
-        candidates.append(GroupShuffleSplit(n_splits=tries, test_size=validation_fraction,
-                                            random_state=random_state).split(np.zeros(n), y, groups))
-    if n >= 2:
-        candidates.append(ShuffleSplit(n_splits=tries, test_size=validation_fraction,
-                                       random_state=random_state).split(np.zeros(n)))
-    for splits in candidates:
-        for fit_rows, val_rows in splits:
-            if len(val_rows) > 0 and len(np.unique(y[fit_rows])) == n_labels:
-                return fit_rows, val_rows
-    return None
+        splitter = GroupShuffleSplit(n_splits=1, test_size=validation_fraction, random_state=random_state)
+    else:
+        splitter = ShuffleSplit(n_splits=1, test_size=validation_fraction, random_state=random_state)
+    fit_rows, val_rows = next(splitter.split(np.zeros(n), groups=groups))
+    return (fit_rows, val_rows) if len(fit_rows) and len(val_rows) else None
 
 
-class EarlyStopping:
+def init_scores(proba):
     """
-    monitor of GradientBoostingClassifier.fit(): stops when the weighted log loss on validation rows has not improved
-    by more than tol for n_iter_no_change stages, like the classifier's own early stopping (the last n_iter_no_change
-    stages are kept), but on validation rows chosen by the caller and with the k-NN init predictions of those rows
-    given here (KnnInit can only serve the fit rows during fit).
-    proba_init: init (k-NN) probabilities of the validation rows, (n_val, n_labels)
+    LightGBM raw scores of the k-NN probabilities (n, n_labels): log odds of label 1, shape (n,), with two labels
+    (binary objective), log probabilities (n, n_labels) otherwise (multiclass softmax, which ignores a per-row
+    constant)
     """
+    eps = np.finfo(np.float64).eps
+    p = np.clip(np.asarray(proba, dtype=float), eps, 1 - eps)
+    return np.log(p[:, 1] / p[:, 0]) if p.shape[1] == 2 else np.log(p)
 
-    def __init__(self, X_val, y_val, w_val, proba_init, n_iter_no_change=10, tol=1e-4):
-        self.X_val, self.y_val, self.w_val = X_val, y_val, w_val
-        self.n_iter_no_change, self.tol = n_iter_no_change, tol
-        p = np.clip(proba_init, np.finfo(np.float64).eps, 1 - np.finfo(np.float64).eps)
-        # raw predictions of the init as sklearn's losses define them, up to a per-row constant in the multiclass
-        # case, which the softmax ignores
-        self.raw = np.log(p[:, 1:] / (1 - p[:, 1:])) if p.shape[1] == 2 else np.log(p)
-        self.best_loss, self.best_stage, self.scores = np.inf, -1, []
 
-    def loss(self):
-        if self.raw.shape[1] == 1:
-            p1 = 1 / (1 + np.exp(-self.raw[:, 0]))
-            p = np.stack([1 - p1, p1], axis=1)
-        else:
-            e = np.exp(self.raw - self.raw.max(axis=1, keepdims=True))
-            p = e / e.sum(axis=1, keepdims=True)
-        p_true = np.maximum(p[np.arange(len(p)), self.y_val], 1e-300)
-        return -(self.w_val @ np.log(p_true)) / self.w_val.sum()
-
-    def __call__(self, i, estimator, local_vars):
-        for k, tree in enumerate(estimator.estimators_[i]):
-            self.raw[:, k] += estimator.learning_rate * tree.predict(self.X_val)
-        loss = self.loss()
-        self.scores.append(loss)
-        if loss < self.best_loss - self.tol:
-            self.best_loss, self.best_stage = loss, i
-        return i - self.best_stage >= self.n_iter_no_change
+def scores_to_proba(raw, n_labels):
+    """Label probabilities (n, n_labels) of LightGBM raw scores (binary: (n,), multiclass: (n, n_labels))"""
+    if n_labels == 2:
+        p1 = 1 / (1 + np.exp(-np.asarray(raw).reshape(-1)))
+        return np.stack([1 - p1, p1], axis=1)
+    raw = np.asarray(raw).reshape(-1, n_labels)
+    e = np.exp(raw - raw.max(axis=1, keepdims=True))
+    return e / e.sum(axis=1, keepdims=True)
 
 
 def unary_potential(test_annotation, pooled_training_annotations, k=3, weights=None, appearance="pca",
@@ -653,7 +592,7 @@ def unary_potential(test_annotation, pooled_training_annotations, k=3, weights=N
                    multiplied by (size of its label) ** -label_balance, so that the dominant BACKGROUND_LABEL (and
                    other frequent labels) do not outvote rare fields just by being more numerous. The same weights
                    are the sample weights of the GBDT refinement.
-    refine: refine the k-NN probabilities with a GradientBoostingClassifier whose init is the k-NN (see UnaryModel).
+    refine: refine the k-NN probabilities with a LightGBM GBDT that starts from the k-NN (see UnaryModel).
             Needs at least two labels, otherwise the k-NN is used as is.
     fasttext_model: fastText model for the GBDT word vector features (see load_fasttext()): a loaded model, a path
                     of a .bin, a language code ("en") to download that language's Common Crawl model once, or None
@@ -661,9 +600,9 @@ def unary_potential(test_annotation, pooled_training_annotations, k=3, weights=N
                     fasttext_cache_dir(). False: no word vectors, the GBDT gets only the token shape features.
     text_components: reduce the fastText vectors to this many PCA components (fitted on the training boxes'
                      vectors) before the GBDT, None keeps the full vectors
-    gbdt_params: GradientBoostingClassifier parameters, override DEFAULT_GBDT_PARAMS key by key. Early stopping is
-                 on by default (n_iter_no_change, validation_fraction, tol, done on a split by training page, see
-                 UnaryModel), n_iter_no_change None turns it off
+    gbdt_params: LightGBM parameters, override DEFAULT_GBDT_PARAMS key by key. Early stopping is on by default
+                 (early_stopping_rounds, validation_fraction, min_delta, on a split by training page, see UnaryModel),
+                 early_stopping_rounds None turns it off
 
     Returns: (U, labels) where U[p, a] is the log probability of box p having label labels[a], shape (n_boxes, n_labels)
     """
@@ -687,17 +626,17 @@ class UnaryModel:
     """
     Fitted unary potential, see fit_unary()
 
-    The k-NN label probabilities are refined by a GradientBoostingClassifier with the k-NN as its init estimator
-    (KnnInit): the GBDT starts from the k-NN log odds and its trees add corrections learned from text features of
+    The k-NN label probabilities are refined by a LightGBM GBDT whose init_score is the k-NN (init_scores()): the
+    GBDT starts from the k-NN log probabilities and its trees add corrections learned from text features of
     each box, of the nearest box to its left and of the nearest box on top of it (see left_and_top_neighbours()).
     The features of each of the three boxes are the token shape (token_shape()) and the fastText vector of its text
     (word vector, sentence vector for units with whitespace), by default reduced to text_components dimensions with
     a PCA fitted on the training boxes' vectors; the two neighbours also get a 0/1 present flag (absent neighbours
     are all zeros).
-    Early stopping: validation_fraction of the training pages (of the boxes, with one training page) is held out,
-    keeping every label in the fit part, and boosting stops when the weighted validation log loss has not improved
-    by tol for n_iter_no_change stages (EarlyStopping). The GBDT is fitted on the rest; n_estimators is the upper
-    bound. If no split keeps every label in the fit part, it is fitted on all boxes without early stopping.
+    Early stopping: validation_fraction of the training pages (of the boxes, with one training page) is held out
+    with their k-NN init scores, and boosting stops when the weighted validation log loss has not improved by
+    min_delta for early_stopping_rounds rounds; prediction uses the best round. The GBDT is fitted on the rest,
+    num_boost_round is the upper bound.
     For the GBDT training rows the k-NN probabilities are out of fold: each training page's boxes are voted on by the
     other training pages only (with one training page, leave one box out), as the k-NN of a test page never sees the
     page itself. Without that, every training box is its own exact match and the GBDT would learn nothing.
@@ -819,14 +758,21 @@ class UnaryModel:
         return proba
 
     def _fit_gbdt(self, pooled_training_annotations, train_feats, train_page, fasttext_model, gbdt_params):
-        gbdt_params = dict(gbdt_params)
-        # early stopping is done here (validation split by page, k-NN init of the validation rows), not by
-        # GradientBoostingClassifier, whose own split would not match the k-NN probabilities queued in KnnInit
-        n_iter_no_change = gbdt_params.pop("n_iter_no_change", None)
-        validation_fraction = gbdt_params.pop("validation_fraction", 0.1)
-        tol = gbdt_params.pop("tol", 1e-4)
+        params = dict(gbdt_params)
+        num_boost_round = params.pop("num_boost_round", 100)
+        early_stopping_rounds = params.pop("early_stopping_rounds", None)
+        min_delta = params.pop("min_delta", 0.0)
+        validation_fraction = params.pop("validation_fraction", 0.2)
+        n_labels = len(self.labels)
+        if n_labels == 2:
+            params.update(objective="binary")
+        else:
+            params.update(objective="multiclass", num_class=n_labels)
 
         self.fasttext = load_fasttext(fasttext_model)
+        if self.fasttext is None:
+            warnings.warn(f"no fastText model (fasttext_model or ${FASTTEXT_MODEL_ENV}), the GBDT refinement of the "
+                          "unary potential uses token shape features only")
         self._text_vectors = {}
         self.text_pca = None
         if self.fasttext is not None and self.text_components is not None:
@@ -838,27 +784,23 @@ class UnaryModel:
 
         X = np.vstack([self._text_features(ann) for ann in pooled_training_annotations])
         y, w = self.train_label_index, self.train_weight
-        proba = self._out_of_fold_proba(train_feats, train_page)
-        self.knn_init = KnnInit(n_labels=len(self.labels))
-        self.gbdt = GradientBoostingClassifier(init=self.knn_init, n_iter_no_change=None, **gbdt_params)
+        init = init_scores(self._out_of_fold_proba(train_feats, train_page))
 
         split = None
-        if n_iter_no_change is not None:
-            split = validation_split(y, train_page, len(self.labels), validation_fraction,
-                                     random_state=gbdt_params.get("random_state"))
-            if split is None:
-                warnings.warn("no validation split keeps every label in the GBDT fit rows, "
-                              "fitting the GBDT without early stopping")
-        if split is None:
-            fit_rows, monitor = np.arange(len(y)), None
-        else:
-            fit_rows, val_rows = split
-            monitor = EarlyStopping(X[val_rows], y[val_rows], w[val_rows], proba[val_rows], n_iter_no_change, tol)
-        with self.knn_init.queued(proba[fit_rows]):
-            self.gbdt.fit(X[fit_rows], y[fit_rows], sample_weight=w[fit_rows], monitor=monitor)
-        self.early_stopping = monitor
-        if not np.array_equal(self.gbdt.classes_, np.arange(len(self.labels))):
-            raise RuntimeError("GBDT classes do not match the unary label axis")
+        if early_stopping_rounds is not None:
+            split = validation_split(train_page, validation_fraction, random_state=params.get("seed", 0))
+        fit_rows = np.arange(len(y)) if split is None else split[0]
+        train_set = lgb.Dataset(X[fit_rows], label=y[fit_rows], weight=w[fit_rows], init_score=init[fit_rows],
+                                free_raw_data=True)
+        valid_sets, callbacks = [], []
+        if split is not None:
+            val_rows = split[1]
+            valid_sets = [lgb.Dataset(X[val_rows], label=y[val_rows], weight=w[val_rows], init_score=init[val_rows],
+                                      reference=train_set)]
+            callbacks = [lgb.early_stopping(early_stopping_rounds, first_metric_only=True, verbose=False,
+                                            min_delta=min_delta)]
+        self.gbdt = lgb.train(params, train_set, num_boost_round=num_boost_round, valid_sets=valid_sets,
+                              callbacks=callbacks)
 
     def _text_vector(self, text):
         """fastText vector of a text (cached): word vector, or sentence vector if it has whitespace inside"""
@@ -916,8 +858,10 @@ class UnaryModel:
         U = self._vote(dist, neighbours)
 
         if self.gbdt is not None:
-            # the GBDT starts from the k-NN probabilities (its init) and adds its trees' corrections
-            with self.knn_init.queued(U):
-                U = self.gbdt.predict_proba(self._text_features(test_annotation))
+            # the GBDT starts from the k-NN probabilities (its init score) and adds its trees' corrections, up to the
+            # best round of early stopping (all rounds without it)
+            raw = self.gbdt.predict(self._text_features(test_annotation), raw_score=True,
+                                    num_iteration=self.gbdt.best_iteration or None)
+            U = scores_to_proba(np.reshape(raw, init_scores(U).shape) + init_scores(U), len(labels))
             U = (U + self.smoothing) / (1 + len(labels) * self.smoothing)
         return np.log(U), labels
