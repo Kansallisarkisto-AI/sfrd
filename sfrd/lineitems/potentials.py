@@ -58,10 +58,10 @@ DEFAULT_KNN_WEIGHTS = {"x": 1.0, "y": 1.0, "w": 1.0, "h": 1.0, "hog": 0.4, "pca"
 # objective and num_class are set from the labels.
 # A smaller learning rate with more patience than LightGBM's usual settings: with the default 0.1 / 10 the
 # refinement stopped after ~12 rounds on noisy held out pages, 0.05 / 30 runs ~40 rounds with a lower held out loss.
-DEFAULT_GBDT_PARAMS = {"num_boost_round": 500, "learning_rate": 0.05, "num_leaves": 7, "min_data_in_leaf": 20,
+DEFAULT_GBDT_PARAMS = {"num_boost_round": 500, "learning_rate": 0.05, "num_leaves": 7, "min_data_in_leaf": 5,
                        "feature_fraction": 0.8, "bagging_fraction": 0.8, "bagging_freq": 1, "seed": 0,
                        "verbosity": -1, "early_stopping_rounds": 30, "min_delta": 1e-4, "validation_fraction": 0.2,
-                       "lambda_l2": 1.0}
+                       "lambda_l2": 5.0}
 
 # number of PCA components the fastText vectors are reduced to before the GBDT (fitted on the training boxes'
 # vectors), None keeps the full vectors
