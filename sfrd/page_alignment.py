@@ -611,6 +611,8 @@ _final_ransac_threshold = None
 _final_lm_canons = None  # final_alignment_all_roots(): root index -> lm_canon
 _final_T_to_roots = None  # final_alignment_all_roots(): root index -> T_to_root
 _final_min_matches = None
+_final_min_inlier_ratio = None
+_final_graph_fallback = None
 
 def _align_worker(page_idx):
     """
@@ -627,7 +629,8 @@ def _align_worker(page_idx):
     """
     global _final_all_images, _final_feats, _final_kpnode_to_lm, _final_lm_canon
     global _final_T_to_root, _final_root_ph, _final_root_index, _final_s_root_small
-    global _final_n_roots, _final_ransac_threshold, _final_min_matches
+    global _final_n_roots, _final_ransac_threshold, _final_min_matches, _final_min_inlier_ratio
+    global _final_graph_fallback
 
     if page_idx < _final_n_roots:
         return None
@@ -657,7 +660,17 @@ def _align_worker(page_idx):
         confidence=config["ransac_final"]["confidence"],
     )
 
+    # proportional threshold: at least min_inlier_ratio of the root's landmarks (stable features) must be inliers,
+    # in addition to min_matches. A rejected page is not aligned at all (no fallback to the graph transform), so that
+    # pages sharing only e.g. headers or footers with the root are not aligned to it.
+    if estimation_result is not None and _final_min_inlier_ratio:
+        if estimation_result[1] < _final_min_inlier_ratio * len(_final_lm_canon):
+            return None
+
     if estimation_result is None:
+        # fallback to the transform propagated through the pairwise graph, without landmark inliers
+        if not _final_graph_fallback:
+            return None
         M_small = _final_T_to_root.get(page_idx)
 
         if M_small is None:
@@ -727,6 +740,8 @@ def final_alignment_parallel(
     min_matches=10,
     ransac_threshold=3.0,
     processes=None,
+    min_inlier_ratio=0.0,
+    graph_fallback=True,
 ):
     """
     Runs landmark-based final alignment in parallel.
@@ -741,6 +756,8 @@ def final_alignment_parallel(
         T_to_root: Mapping from image index to root transform.
         min_matches: Minimum landmark matches required.
         ransac_threshold: RANSAC reprojection threshold.
+        min_inlier_ratio: Minimum fraction of the root's landmarks that must be RANSAC inliers.
+        graph_fallback: If landmark-based estimation fails, use the transform to root from the pairwise graph.
         processes: Number of worker processes.
 
     Returns:
@@ -748,7 +765,8 @@ def final_alignment_parallel(
     """
     global _final_all_images, _final_feats, _final_kpnode_to_lm, _final_lm_canon
     global _final_T_to_root, _final_root_ph, _final_root_index, _final_s_root_small
-    global _final_n_roots, _final_ransac_threshold, _final_min_matches
+    global _final_n_roots, _final_ransac_threshold, _final_min_matches, _final_min_inlier_ratio
+    global _final_graph_fallback
 
     _final_all_images = all_images
     _final_feats = feats
@@ -761,6 +779,8 @@ def final_alignment_parallel(
     _final_n_roots = n_roots
     _final_ransac_threshold = ransac_threshold
     _final_min_matches = min_matches
+    _final_min_inlier_ratio = min_inlier_ratio
+    _final_graph_fallback = graph_fallback
 
     page_indices = range(n_roots, len(all_images))
 
@@ -808,6 +828,8 @@ def final_alignment_all_roots(
     min_matches=10,
     ransac_threshold=3.0,
     processes=None,
+    min_inlier_ratio=0.0,
+    graph_fallback=True,
 ):
     """
     final_alignment_parallel() for several roots in one process pool.
@@ -823,7 +845,8 @@ def final_alignment_all_roots(
         dict: Mapping from root index to {page index: alignment result tuple}, for every root of lm_canons.
     """
     global _final_all_images, _final_feats, _final_kpnode_to_lm, _final_lm_canons, _final_T_to_roots
-    global _final_n_roots, _final_ransac_threshold, _final_min_matches
+    global _final_n_roots, _final_ransac_threshold, _final_min_matches, _final_min_inlier_ratio
+    global _final_graph_fallback
 
     _final_all_images = all_images
     _final_feats = feats
@@ -833,6 +856,8 @@ def final_alignment_all_roots(
     _final_n_roots = n_roots
     _final_ransac_threshold = ransac_threshold
     _final_min_matches = min_matches
+    _final_min_inlier_ratio = min_inlier_ratio
+    _final_graph_fallback = graph_fallback
 
     T_q = {root_index: {} for root_index in lm_canons}
     if not tasks:
@@ -954,6 +979,7 @@ def align_pages(
     kpnode_to_lm, components, image_components = build_track_components(edges)
     min_support = config["page_alignment"]["min_support"]
     min_matches = config["ransac_final"]["min_matches"]
+    graph_fallback = config["ransac_final"].get("graph_fallback", False)
 
     component_image_counts = {}  # component -> {image: number of its keypoints in the component}
 
@@ -976,14 +1002,14 @@ def align_pages(
         T_to_roots[root_idx] = T_root
 
         # A page can only be aligned to this root if at least min_matches of its keypoints have a landmark of the
-        # root (estimate_affine_from_landmarks()) or, failing that, if it has a transform to the root (fallback):
-        # the other pages would give None, so they are not sent to the workers.
+        # root (estimate_affine_from_landmarks()) or, failing that, if it has a transform to the root (fallback, if
+        # enabled): the other pages would give None, so they are not sent to the workers.
         landmark_keypoints = defaultdict(int)
         for c in lm_canon:
             for i, count in image_counts(c).items():
                 landmark_keypoints[i] += count
         tasks.extend((root_idx, page_idx) for page_idx in range(n_roots, len(all_images))
-                     if landmark_keypoints[page_idx] >= min_matches or page_idx in T_root)
+                     if landmark_keypoints[page_idx] >= min_matches or (graph_fallback and page_idx in T_root))
 
     print(f"Tracks complete, starting final alignment in parallel: {len(tasks)} page and root pairs "
           f"for {len(root_indices)} roots")
@@ -997,7 +1023,9 @@ def align_pages(
         lm_canons,
         T_to_roots,
         min_matches=min_matches,
-        ransac_threshold=config["ransac_final"]["pixel_threshold"]
+        ransac_threshold=config["ransac_final"]["pixel_threshold"],
+        min_inlier_ratio=config["ransac_final"].get("min_inlier_ratio", 0.0),
+        graph_fallback=graph_fallback
     )
     T_q_list = [final_per_root[root_idx] for root_idx in root_indices]  # in root order, as the merge below expects
 
