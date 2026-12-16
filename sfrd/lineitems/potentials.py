@@ -55,7 +55,7 @@ DEFAULT_KNN_WEIGHTS = {"x": 1.0, "y": 1.0, "w": 1.0, "h": 1.0, "hog": 0.4, "pca"
 #                          by min_delta for this many rounds, None turns early stopping off
 #   validation_fraction: share of the training pages held out for early stopping (of the boxes, with one page)
 # objective and num_class are set from the labels.
-DEFAULT_GBDT_PARAMS = {"num_boost_round": 500, "learning_rate": 0.1, "num_leaves": 7, "min_data_in_leaf": 8,
+DEFAULT_GBDT_PARAMS = {"num_boost_round": 500, "learning_rate": 0.1, "num_leaves": 15, "min_data_in_leaf": 20,
                        "feature_fraction": 0.8, "bagging_fraction": 0.8, "bagging_freq": 1, "seed": 0,
                        "verbosity": -1, "early_stopping_rounds": 10, "min_delta": 1e-4, "validation_fraction": 0.2}
 
