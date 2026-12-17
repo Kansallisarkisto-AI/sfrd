@@ -660,8 +660,8 @@ class ContentModel:
                 "intercept": float(self.model.intercept_[0]), "constant": None}
 
 
-def unary_potential(test_annotation, pooled_training_annotations, k=21, weights=None, smoothing=0.01,
-                    label_balance=1.0, blank=None):
+def unary_potential(test_annotation, pooled_training_annotations, k=1, weights=None, smoothing=0.01,
+                    label_balance=0.0, blank=None):
     """
     Calculate unary potential for different possible labels of bounding boxes in test_annotation based on k-NN to the training annotation
 
@@ -696,7 +696,7 @@ def fit_unary(pooled_training_annotations, **kwargs):
 class UnaryModel:
     """Fitted unary potential, see fit_unary()"""
 
-    def __init__(self, pooled_training_annotations, k=21, weights=None, smoothing=0.01, label_balance=1.0,
+    def __init__(self, pooled_training_annotations, k=1, weights=None, smoothing=0.01, label_balance=0.0,
                  blank=None):
         if label_balance < 0:
             raise ValueError(f"label_balance must be >= 0, got {label_balance}")
