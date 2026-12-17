@@ -384,17 +384,25 @@ def align_split(records, train_files, test_files, cache_dir, work_dir, batch_siz
        aligned directly to its own root, so it aligns to another training page, possibly through test pages.
        The owner root of a test page is its closest template.
     b. Connected components of the pairwise alignment graph of a, over training and test pages (a copy is the same
-       node as its root).
-    c. Pooling: for every closest template R, the other training pages and the test pages of R's component are
-       aligned to R (the only root). Only the results of the training pages are kept: the test pages are there so
-       that paths to R can go through them.
+       node as its root), for diagnostics, and assignment clusters: connected components of the graph with one link
+       from every aligned page (test page or training copy) to the root that its final alignment in a chose.
+    c. Pooling: for every closest template R, the other training pages and the test pages of R's assignment cluster
+       are aligned to R (the only root). Only the results of the training pages are kept: the test pages are there
+       so that paths to R can go through them.
+       Assignment clusters and not pairwise graph components: in align_pages() with a single root, the root owns
+       every page reachable from it, so the tracks of every page in the call become its landmarks. One spurious
+       pairwise edge (e.g. page 0 and page 1 of a document sharing only a header stamp) joins different templates
+       into one component, and the other template's tracks would then become "ghost" landmarks in R's frame, so that
+       its pages align to R and their labels are pooled into R's frame. The final assignments of a were decided by
+       the competition between the roots, so a cluster only holds pages that a assigned to one of its roots.
 
     Returns a dict:
       "test": {test key: {"root": closest template key, "result": align_pages() result}}
       "train_links": {training key: {"root": key, "result": ...}} alignment of each training page to another one
       "components": [[keys of training and test pages], ...] connected components of the alignment graph
-      "pooled": {closest template key: {training key: {"result": ...}}} the other training pages of its component
-                aligned to it
+      "assignment_clusters": [[keys of training and test pages], ...] connected components of the final assignments
+      "pooled": {closest template key: {training key: {"result": ...}}} the other training pages of its assignment
+                cluster aligned to it
       "landmarks": {root key: (n, 2) array} stable visual features of the root (alignment landmarks, relative x, y in
                 the root frame), for the landmark count feature of the unary potential. A root is in several
                 align_pages() calls (batches of a, and c); it keeps the largest landmark set of them.
@@ -438,17 +446,21 @@ def align_split(records, train_files, test_files, cache_dir, work_dir, batch_siz
             else:
                 test_alignment[node_of_path[str(path)]] = entry
 
-    # b. connected components of the alignment graph, over training and test pages
+    # b. connected components of the alignment graph, over training and test pages (diagnostics), and clusters of
+    # the final assignments: one link from every aligned page (test page or training copy) to its chosen root
     components = connected_components(train_keys + test_keys, graph_links)
-    component_of = {key: component for component in components for key in component}
+    assignment_links = [(key, entry["root"]) for links in (train_links, test_alignment)
+                        for key, entry in links.items()]
+    assignment_clusters = connected_components(train_keys + test_keys, assignment_links)
+    cluster_of = {key: cluster for cluster in assignment_clusters for key in cluster}
 
-    # c. pooling: the other pages of the component of every closest template aligned to it (it is the only root),
-    # test pages included as images for the paths, only the training page results are kept
+    # c. pooling: the other pages of the assignment cluster of every closest template aligned to it (it is the only
+    # root), test pages included as images for the paths, only the training page results are kept
     train_set = set(train_keys)
     pooled = {}
     for root in sorted({value["root"] for value in test_alignment.values()}):
         pooled[root] = {}
-        members = [key for key in component_of[root] if key != root]
+        members = [key for key in cluster_of[root] if key != root]
         if not any(key in train_set for key in members):
             continue
         images = [copy_of_key[key] if key in train_set else test_path_of[key] for key in members]
@@ -461,8 +473,8 @@ def align_split(records, train_files, test_files, cache_dir, work_dir, batch_siz
             for path, result in aligned.items():
                 if str(path) in is_copy:
                     pooled[root][node_of_path[str(path)]] = {"result": _strip_result(result)}
-    return {"test": test_alignment, "train_links": train_links, "components": components, "pooled": pooled,
-            "landmarks": landmarks}
+    return {"test": test_alignment, "train_links": train_links, "components": components,
+            "assignment_clusters": assignment_clusters, "pooled": pooled, "landmarks": landmarks}
 
 
 def _strip_result(result):
@@ -1145,6 +1157,10 @@ def run_split(split_file, dataset_dir, meta, records, args):
                    "component_sizes_train_test": sorted(([sum(k[0] in train_set for k in c),
                                                           sum(k[0] not in train_set for k in c)]
                                                          for c in alignment["components"]), reverse=True),
+                   "assignment_cluster_sizes_train_test": sorted(([sum(k[0] in train_set for k in c),
+                                                                   sum(k[0] not in train_set for k in c)]
+                                                                  for c in alignment.get("assignment_clusters", [])
+                                                                  if len(c) > 1), reverse=True),
                    "closest_templates_used": len(alignment["pooled"]),
                    "pooled_pages_per_closest_template": round(float(np.mean(
                        [1 + len(v) for v in alignment["pooled"].values()])), 2) if alignment["pooled"] else None,
