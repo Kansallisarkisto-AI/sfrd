@@ -66,11 +66,36 @@
 # the validation set:
 #   python -m vrdu.evaluate --base_dirpath /path/to/vrdu/ad-buy-form --extraction_path out/standard \
 #       --eval_set valid --eval_output_path out/standard-valid-results.tsv
+#
+# k-NN features (--save_knn): <output_dir>/<mode>/<split name>-<eval set>_knn.pkl.gz (gzip pickle of plain dicts,
+# lists and numpy arrays) with the unary k-NN of the (glued) units of every predicted page, for inspection (e.g. with
+# the VRDU viewer):
+#   {"meta": {"split", "eval_set", "mode", "unit", "appearance", "glue", "format": 1},
+#    "training": {root key: UnaryModel.training_table() of the root's model of this mode: "feature_names",
+#                 "feature_scales" (column = raw feature * scale), "labels", "k", "appearance", "weights",
+#                 "landmark_scale", "boxes" ([{"key", "label", "text", "x", "y", "w", "h"}] in the root frame),
+#                 "features" ((n_train, n_features) float32)},
+#    "pages": {page key: {"root", "units" ([{"text", "box": [x, y, w, h] in the root frame,
+#                                            "orig": [x, y, w, h] in the page's own frame, "label": fitted label}]),
+#                         "features" ((n_units, n_features) float32), "neighbours" ((n_units, k) int32, rows of the
+#                         root's training "features"), "distances", "votes" ((n_units, k) float32),
+#                         "log_U" ((n_units, n_labels) float32, columns: the root's "labels"),
+#                         "line_items" (fitted line items, lists of unit indices),
+#                         "edges" ([[p, q, label_a, label_b]] chosen by fit_model(), before small line items are
+#                         dropped), "fit_status", "fit_value"}}}
+# The training table also has "pairwise" (None without training line items): {"pairs": [[label_a, label_b]],
+# "params": [{"same" | "null": {"mu", "sigma", "nu": [dx, dy]}}] (Student-t parameters of each pair, so that
+# P[p, q] = sum over both axes of t.logpdf(d; same) - t.logpdf(d; null), d = top left corner of q - that of p, in the
+# root frame), "skip_costs" (skip cost of an edge of each pair), "before", "after" ({label: cost of starting / ending a
+# line item with it}), "unary_weight", "pairwise_weight", "skip_penalty"}, the objective of fit_model() being
+# unary_weight * U + sum over chosen edges of (pairwise_weight * P - skip cost) - start and end costs.
+# The token level k-NN that decides the gluing of sub-tokens is not saved.
 
 import argparse
 import collections
 import fnmatch
 import gzip
+import inspect
 import json
 import multiprocessing as mp
 import os
@@ -84,6 +109,8 @@ import numpy as np
 
 from .annotations_vrdu import line_item_fields_from_meta, ocr_boxes, record_to_pages
 from .lineitems.inference import PreparedTraining, label_page_prepared
+from .lineitems.optimization import (fields_after, fields_before, fit_model, skip_penalty_per_field,
+                                     skipped_fields)
 from .lineitems.postprocessing import drop_small_line_items
 from .lineitems.potentials import BACKGROUND_LABEL, DEFAULT_KNN_WEIGHTS, min_line_item_fields
 
@@ -811,6 +838,52 @@ def line_item_entities(result, line_fields, scores=False):
 _W = {}
 
 
+def knn_page_record(result, root):
+    """--save_knn record of one page and mode, from label_page_prepared(explain=True)"""
+    knn, units = result["knn"], result["units"]
+    out_units = []
+    for unit, label in zip(units, result["labels"]):
+        tokens = unit.get("tokens", [unit])
+        x0 = min(t["orig"][0] for t in tokens)
+        y0 = min(t["orig"][1] for t in tokens)
+        x1 = max(t["orig"][0] + t["orig"][2] for t in tokens)
+        y1 = max(t["orig"][1] + t["orig"][3] for t in tokens)
+        out_units.append({"text": unit.get("text", ""), "label": label,
+                          "box": [float(unit["x"]), float(unit["y"]), float(unit["w"]), float(unit["h"])],
+                          "orig": [float(x0), float(y0), float(x1 - x0), float(y1 - y0)]})
+    fit = result.get("fit") or {}
+    return {"root": root, "units": out_units, "features": np.asarray(knn["features"], np.float32),
+            "neighbours": np.asarray(knn["neighbours"], np.int32),
+            "distances": np.asarray(knn["distances"], np.float32), "votes": np.asarray(knn["votes"], np.float32),
+            "log_U": np.asarray(knn["U"], np.float32),
+            "line_items": [[int(p) for p in item] for item in result["line_items"]],
+            "edges": [[int(p), int(q), a, b] for p, q, a, b in fit.get("edges", [])],
+            "fit_status": fit.get("status"), "fit_value": fit.get("value")}
+
+
+def knn_training_record(prepared):
+    """--save_knn training table of a root's model of one mode (float32 features), with its pairwise potential"""
+    table = prepared.unit_unary.training_table()
+    pairwise = None
+    if prepared.pairwise is not None:
+        defaults = {name: p.default for name, p in inspect.signature(fit_model).parameters.items()
+                    if p.default is not inspect.Parameter.empty}
+        pairs = sorted(prepared.pairwise.pairs)
+        pair_set = set(pairs)
+        penalties = skip_penalty_per_field(prepared.skip_penalty, pair_set)
+        line_labels = sorted({label for pair in pairs for label in pair})
+        pairwise = {"pairs": [list(pair) for pair in pairs],
+                    "params": [prepared.pairwise.params[pair] for pair in pairs],
+                    "skip_costs": [float(skipped_fields(pair_set, a, b, penalties)) for a, b in pairs],
+                    "before": {label: float(fields_before(pair_set, label, penalties)) for label in line_labels},
+                    "after": {label: float(fields_after(pair_set, label, penalties)) for label in line_labels},
+                    "unary_weight": float(defaults["unary_weight"]),
+                    "pairwise_weight": float(defaults["pairwise_weight"]),
+                    "skip_penalty": penalties}
+    return {**table, "feature_scales": np.asarray(table["feature_scales"], np.float64),
+            "features": np.asarray(table["features"], np.float32), "pairwise": pairwise}
+
+
 def _predict_page(key):
     """Predictions of every mode for one aligned test page"""
     ann, alignment, modes, options = _W["annotator"], _W["test_alignment"][key], _W["modes"], _W["options"]
@@ -821,12 +894,23 @@ def _predict_page(key):
     out = {"key": key, "root": alignment["root"], "inliers": inliers, "n_units": len(test["boxes"])}
     line_fields = set(ann.line_fields)
     fit_kwargs = {"time_limit": options["fit_time_limit"]}
+    save_knn = options.get("save_knn", False)
+    if save_knn:
+        # the training table of a root goes out once per worker and mode (run_split() keeps one per root)
+        sent = _W.setdefault("knn_sent", set())
+        out["knn"], out["knn_training"] = {}, {}
+        for mode, prepared in model.prepared.items():
+            if not prepared.empty and (alignment["root"], mode) not in sent:
+                sent.add((alignment["root"], mode))
+                out["knn_training"][mode] = knn_training_record(prepared)
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         if "standard" in model.prepared:
             # line items trained without the standard field labels, standard fields from the template annotations
             result = label_page_prepared(test, model.prepared["standard"], drop_small=options["drop_small"],
-                                         fit_kwargs=fit_kwargs)
+                                         fit_kwargs=fit_kwargs, explain=save_knn)
+            if save_knn and "knn" in result:
+                out["knn"]["standard"] = knn_page_record(result, alignment["root"])
             out["standard"] = {"standard": overlap_standard_fields(
                                    test["boxes"], test["lines"], None, boxes=model.template_boxes,
                                    threshold=options["association_overlap_threshold"],
@@ -835,9 +919,12 @@ def _predict_page(key):
         if "standarditem" in model.prepared:
             # the standard fields of each training page as one line item; small line items are dropped among the
             # real line items only
-            result = label_page_prepared(test, model.prepared["standarditem"], drop_small=False, fit_kwargs=fit_kwargs)
+            result = label_page_prepared(test, model.prepared["standarditem"], drop_small=False, fit_kwargs=fit_kwargs,
+                                         explain=save_knn)
             if options["drop_small"]:
                 result = drop_small_real_line_items(result, line_fields, model.line_min_fields)
+            if save_knn and "knn" in result:
+                out["knn"]["standarditem"] = knn_page_record(result, alignment["root"])
             # every fitted standard field line item gives its copy of the standard fields, one entity per occurrence,
             # with its unary score for choosing between the copies of a document (see document_predictions())
             out["standarditem"] = {"standard": [(model.alias_field[label], entity, score)
@@ -979,7 +1066,7 @@ def run_split(split_file, dataset_dir, meta, records, args):
                        "max_pooled": args.max_pooled, "skip_penalty": args.skip_penalty,
                        "per_field_skip": not args.uniform_skip_penalty,
                        "skip_prior_weight": args.skip_prior_weight,
-                       "landmark_weight": args.landmark_weight})
+                       "landmark_weight": args.landmark_weight, "save_knn": args.save_knn})
     # pages of one closest template go to a worker together, so that its RootModel is built once per worker
     chunks = prediction_chunks(test_alignment, args.processes)
     predictions = {}
@@ -1038,6 +1125,18 @@ def run_split(split_file, dataset_dir, meta, records, args):
                    "results": results}
         with open(out_dir / f"{split_name}-{args.eval_set}_predictions.json", "w", encoding="utf-8") as f:
             json.dump(payload, f)
+        if args.save_knn:
+            knn = {"meta": {"split": split_name, "eval_set": args.eval_set, "mode": mode, "unit": args.unit,
+                            "appearance": args.appearance, "glue": not args.no_glue, "format": 1},
+                   "training": {}, "pages": {}}
+            for key, pred in predictions.items():
+                if mode in pred.get("knn", {}):
+                    knn["pages"][key] = pred["knn"][mode]
+                training = pred.get("knn_training", {}).get(mode)
+                if training is not None:
+                    knn["training"].setdefault(pred["root"], training)
+            with gzip.open(out_dir / f"{split_name}-{args.eval_set}_knn.pkl.gz", "wb", compresslevel=3) as f:
+                pickle.dump(knn, f, protocol=pickle.HIGHEST_PROTOCOL)
         diagnostics[f"{mode}_line_items_merged_by_toolkit_grouping"] = merges
     diagnostics["seconds_total"] = round(time.time() - t0, 1)
     diag_dir = Path(args.output_dir) / "diagnostics"
@@ -1123,6 +1222,10 @@ def main():
     parser.add_argument("--landmark_weight", type=float, default=DEFAULT_KNN_WEIGHTS["landmarks"],
                         help="k-NN weight of the unary feature: number of stable visual features (alignment landmarks "
                              "of the root) inside the unit per unit area, scaled to 0..1 (0 = off).")
+    parser.add_argument("--save_knn", action="store_true",
+                        help="also write <mode>/<split>-<eval set>_knn.pkl.gz: the unary k-NN feature vectors (with "
+                             "feature names), neighbours, distances, votes and label probabilities of the units of "
+                             "every predicted page, and the training features of every closest template")
     
     args = parser.parse_args()
 

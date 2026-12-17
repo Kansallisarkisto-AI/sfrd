@@ -337,6 +337,7 @@ def fit_pairwise(pooled_training_annotations, min_std=0.005, prior_std=PRIOR_OFF
     if isinstance(df, str) and df != "predictive":
         raise ValueError(f"unknown df {df!r}, use None, a number or 'predictive'")
     distributions = {}
+    params = {}  # Student-t parameters of both sides, for inspection (potential.params)
     for a, b in pairs:
         same_ab, null_ab = same[(a, b)], null[(a, b)]
         if not isinstance(df, str):
@@ -344,6 +345,10 @@ def fit_pairwise(pooled_training_annotations, min_std=0.005, prior_std=PRIOR_OFF
             same_ab = StudentT(mu=same_ab.mu, sigma=same_ab.sigma, nu=nu)
             null_ab = StudentT(mu=null_ab.mu, sigma=null_ab.sigma, nu=nu)
         distributions[(a, b)] = (same_ab.dist, null_ab.dist)
+        params[(a, b)] = {side: {"mu": np.broadcast_to(np.asarray(t.mu, dtype=float), 2).tolist(),
+                                 "sigma": np.broadcast_to(np.asarray(t.sigma, dtype=float), 2).tolist(),
+                                 "nu": np.broadcast_to(np.asarray(t.nu, dtype=float), 2).tolist()}
+                          for side, t in (("same", same_ab), ("null", null_ab))}
 
     def potential(test_annotation):
         boxes = test_annotation["boxes"]
@@ -360,6 +365,9 @@ def fit_pairwise(pooled_training_annotations, min_std=0.005, prior_std=PRIOR_OFF
         return potentials
 
     potential.pairs = pairs
+    # {(label_a, label_b): {"same" | "null": {"mu", "sigma", "nu": [dx axis, dy axis]}}}: P[p, q] is the sum over both
+    # axes of t.logpdf(d; same) - t.logpdf(d; null), d = (x[q] - x[p], y[q] - y[p]) of the top left corners
+    potential.params = params
     return potential
 
 
@@ -544,8 +552,16 @@ class UnaryModel:
         # training boxes are all labeled boxes of the training pages, including background
         train = [(ann["image"], box) for ann in pooled_training_annotations for box in ann["boxes"]]
         self.n_train = len(train)
+        self.k = k
+        # where every training box comes from, for explain() / training_table(): the "key" of its page (if the page
+        # annotation has one) and the box itself in the frame of the training pages
+        self.train_boxes = [{"key": ann.get("key"), "label": box["label"], "text": box.get("text", ""),
+                             "x": float(box["x"]), "y": float(box["y"]), "w": float(box["w"]), "h": float(box["h"])}
+                            for ann in pooled_training_annotations for box in ann["boxes"]]
+        self.appearance, self.use_landmarks, self.n_appearance = appearance, False, 0
         if not train:
             self.nn = None
+            self.train_feats = np.zeros((0, 6))
             return
         train_labels = [box["label"] for _, box in train]
         train_crops = [box_crop(image, box, crop_box, crop_size) for image, box in train]
@@ -588,6 +604,8 @@ class UnaryModel:
             train_landmarks = np.zeros((len(train), 0))
 
         train_feats = np.hstack([self._geometry(train), train_appearance, train_landmarks])
+        self.n_appearance = train_appearance.shape[1]
+        self.train_feats = train_feats
 
         # k-NN vote: every neighbour votes for its label with its inverse distance, times the class weight of its
         # label. The vote is done here rather than in KNeighborsClassifier so that each weight is tied to its
@@ -608,11 +626,55 @@ class UnaryModel:
         """(n, 1) weighted landmark feature, density / landmark_scale clipped to 0..1"""
         return (np.minimum(density / self.landmark_scale, 1.0) * self.weights["landmarks"])[:, None]
 
+    def feature_names(self):
+        """Names of the k-NN feature columns (of the matrices of explain() and train_feats)"""
+        prefix = {"hog": "hog", "pca": "pca"}.get(self.appearance, "app")
+        names = ["x0", "y0", "x1", "y1", "w", "h"] + [f"{prefix}_{i}" for i in range(self.n_appearance)]
+        return names + (["landmarks"] if self.use_landmarks else [])
+
+    def feature_scales(self):
+        """
+        Multiplier of every k-NN feature column: column = raw feature * scale, so raw = column / scale. Geometry: its
+        weight. HoG: weights["hog"]. PCA: weights["pca"] / sqrt(total explained variance) (the raw PCA features are
+        whitened). Landmarks: weights["landmarks"] (the raw feature is the landmark density / landmark_scale, 0..1).
+        """
+        w = self.weights
+        scales = [w["x0"], w["y0"], w["x1"], w["y1"], w["w"], w["h"]]
+        if self.n_appearance:
+            scales += [w["hog"] if self.appearance == "hog" else float(self.pca_scale)] * self.n_appearance
+        if self.use_landmarks:
+            scales.append(w["landmarks"])
+        return np.array(scales, dtype=np.float64)
+
+    def training_table(self):
+        """The training side of the k-NN, for inspection: feature names and scales, labels and the training boxes"""
+        return {"feature_names": self.feature_names(), "feature_scales": self.feature_scales(),
+                "labels": list(self.labels), "k": self.k, "appearance": self.appearance,
+                "weights": dict(self.weights), "boxes": self.train_boxes, "features": self.train_feats,
+                "landmark_scale": getattr(self, "landmark_scale", None)}
+
     def __call__(self, test_annotation):
+        details = self.explain(test_annotation)
+        return details["U"], details["labels"]
+
+    def explain(self, test_annotation):
+        """
+        The unary potential with everything it was computed from:
+          "U", "labels": as __call__() (log probabilities, shape (n_boxes, n_labels))
+          "features": (n_boxes, n_features) weighted k-NN features of the test boxes (see feature_names(),
+                      feature_scales())
+          "neighbours": (n_boxes, n_neighbours) indices of the nearest training boxes (rows of train_feats and
+                        train_boxes), sorted by distance, "distances": their manhattan distances, "votes": their votes
+                        (inverse distance times class weight, before normalization)
+        """
         labels = self.labels
         test = [(test_annotation["image"], box) for box in test_annotation["boxes"]]
         if not test:
-            return np.zeros((0, len(labels))), labels
+            n_nb = min(self.k, self.n_train)
+            return {"U": np.zeros((0, len(labels))), "labels": labels,
+                    "features": np.zeros((0, len(self.feature_names()))),
+                    "neighbours": np.zeros((0, n_nb), dtype=np.int64), "distances": np.zeros((0, n_nb)),
+                    "votes": np.zeros((0, n_nb))}
         if self.nn is None:
             raise ValueError("no training boxes")
         test_crops = [box_crop(image, box, self.crop_box, self.crop_size) for image, box in test]
@@ -651,4 +713,5 @@ class UnaryModel:
 
         # smoothing keeps labels without neighbours possible (finite log probability)
         U = (U + self.smoothing) / (1 + len(labels) * self.smoothing)
-        return np.log(U), labels
+        return {"U": np.log(U), "labels": labels, "features": test_feats, "neighbours": neighbours,
+                "distances": dist, "votes": vote}

@@ -45,8 +45,14 @@ class PreparedTraining:
             self.skip_penalty = field_skip_penalties(unit_pages, skip_penalty, skip_prior_weight)
 
 
-def label_page_prepared(test_annotation, prepared, drop_small=True, fit_kwargs=None):
-    """label_page() with the training side already done (PreparedTraining), same result"""
+def label_page_prepared(test_annotation, prepared, drop_small=True, fit_kwargs=None, explain=False):
+    """
+    label_page() with the training side already done (PreparedTraining), same result.
+    explain: the result also has "knn", the k-NN details of the unary potential of the units
+    (UnaryModel.explain(): features, neighbours, distances, votes; its training side is prepared.unit_unary), and,
+    when there is a pairwise potential, "fit": the edges chosen by fit_model() ([(p, q, label_a, label_b)], before
+    small line items are dropped), the solver status and the objective value
+    """
     fit_kwargs = {"skip_penalty": prepared.skip_penalty, **(fit_kwargs or {})}
     boxes = test_annotation["boxes"]
     if not boxes or prepared.empty:
@@ -60,16 +66,31 @@ def label_page_prepared(test_annotation, prepared, drop_small=True, fit_kwargs=N
                            "boxes": [{**box, "tokens": box.get("tokens", [box])} for box in boxes]}
     units = test_annotation["boxes"]
 
-    U, labels = prepared.unit_unary(test_annotation)
+    if explain:
+        knn = prepared.unit_unary.explain(test_annotation)
+        U, labels = knn["U"], knn["labels"]
+    else:
+        knn = None
+        U, labels = prepared.unit_unary(test_annotation)
+    fit = None
     if prepared.pairwise is not None:
         P = prepared.pairwise(test_annotation)
-        fitted, fitted_items, _ = fit_model((U, labels), P, **fit_kwargs)
+        if explain:
+            fitted, fitted_items, value, edges, status = fit_model((U, labels), P, return_edges=True, **fit_kwargs)
+            fit = {"edges": edges, "status": status, "value": float(value)}
+        else:
+            fitted, fitted_items, _ = fit_model((U, labels), P, **fit_kwargs)
     else:
         # no training line items: every label is a field of length 1 (or background), the optimum is the argmax
         fitted, fitted_items = [labels[a] for a in np.argmax(U, axis=1)], []
     if drop_small:
         fitted, fitted_items = drop_small_line_items(fitted, fitted_items, prepared.min_fields)
-    return {"units": units, "labels": list(fitted), "line_items": fitted_items, "U": U, "label_list": labels}
+    result = {"units": units, "labels": list(fitted), "line_items": fitted_items, "U": U, "label_list": labels}
+    if knn is not None:
+        result["knn"] = knn
+    if fit is not None:
+        result["fit"] = fit
+    return result
 
 
 def label_page(test_annotation, train_pages, glue=True, glue_min_prob=0.3, drop_small=True, fit_kwargs=None,
