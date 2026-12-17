@@ -40,14 +40,17 @@ class PreparedTraining:
     by the token and the unit level unary models. blank_images: unlabeled pages of the template in the frame of the
     training pages, added to the blank form (training_blank_form(extra_images=...)), e.g. aligned test pages when
     there is a single training page.
+    single_item_labels: labels with at most one line item per page (fit_model(single_item_labels=...)), e.g. the
+    standard field line item of the VRDU standarditem mode. None: no limit.
     """
 
     def __init__(self, train_pages, glue=True, glue_min_prob=0.3, skip_penalty=5.0, per_field_skip=False,
                  skip_prior_weight=1.0, presence_labels=None, presence_penalty=None, blank_images=None,
-                 **unary_kwargs):
+                 single_item_labels=None, **unary_kwargs):
         self.glue, self.glue_min_prob = glue, glue_min_prob
         self.skip_penalty = skip_penalty
         self.presence_penalty = None
+        self.single_item_labels = set(single_item_labels) if single_item_labels else None
         self.empty = not train_pages
         if self.empty:
             return
@@ -76,7 +79,7 @@ def label_page_prepared(test_annotation, prepared, drop_small=True, fit_kwargs=N
     small line items are dropped), the solver status and the objective value
     """
     fit_kwargs = {"skip_penalty": prepared.skip_penalty, "presence_penalty": prepared.presence_penalty,
-                  **(fit_kwargs or {})}
+                  "single_item_labels": prepared.single_item_labels, **(fit_kwargs or {})}
     boxes = test_annotation["boxes"]
     if not boxes or prepared.empty:
         return {"units": [], "labels": [], "line_items": [], "U": np.zeros((0, 0)), "label_list": []}

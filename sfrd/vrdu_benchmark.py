@@ -30,9 +30,10 @@
 #                   and put into one extra line item per page, in the order of the standard fields in meta.json, so
 #                   the line item model learns the offsets between the standard fields (pairwise potentials) as it
 #                   does for the fields of a real line item. fit_model() then links the standard field units of the
-#                   test page into such a line item. VRDU annotates only the written content of a field on each page,
-#                   not the maximum writable area of the template, so the box of one template page does not cover
-#                   longer content on other pages; labeling units does not have that limit.
+#                   test page into such a line item, at most one per page (fit_model(single_item_labels=...)).
+#                   VRDU annotates only the written content of a field on each page, not the maximum writable area
+#                   of the template, so the box of one template page does not cover longer content on other pages;
+#                   labeling units does not have that limit.
 #                   A field annotated more than once on a page (e.g. property) gets an alias label for each further
 #                   occurrence on the page (in annotation order: "property", then "property@2", ...), so the
 #                   occurrences are separate fields of the line item for the optimization model, each with its own
@@ -92,7 +93,8 @@
 # P[p, q] = sum over both axes of t.logpdf(d; same) - t.logpdf(d; null), d = top left corner of q - that of p, in the
 # root frame), "skip_costs" (skip cost of an edge of each pair), "before", "after" ({label: cost of starting / ending a
 # line item with it}), "unary_weight", "pairwise_weight", "skip_penalty" (as charged by the chains),
-# "presence_penalty" ({label: cost of no unit having the label}, the standard fields in the standarditem mode)}, the
+# "presence_penalty" ({label: cost of no unit having the label}, the standard fields in the standarditem mode),
+# "single_item_labels" (labels with at most one line item per page, the standard fields in the standarditem mode)}, the
 # objective of fit_model() being unary_weight * U + sum over chosen edges of (pairwise_weight * P - skip cost) - start
 # and end costs - presence penalties of the missing presence fields.
 # The training table's "content_model" has the logistic regression of the unary content feature (the "landmarks"
@@ -564,8 +566,9 @@ class RootModel:
                 # missing whether or not a standard field line item is found (fit_model(presence_penalty=...)),
                 # instead of by the chain of the standard field line item, which costs nothing when it is not there
                 presence = set(self.alias_field) if options.get("standard_presence", True) else None
+                # at most one standard field line item per page (fit_model(single_item_labels=...))
                 self.prepared["standarditem"] = PreparedTraining(
-                    pages, glue=options["glue"], presence_labels=presence,
+                    pages, glue=options["glue"], presence_labels=presence, single_item_labels=set(self.alias_field),
                     presence_penalty=options.get("standard_presence_penalty"), **prepared_kwargs)
 
 
@@ -920,7 +923,8 @@ def knn_training_record(prepared):
                     "unary_weight": float(defaults["unary_weight"]),
                     "pairwise_weight": float(defaults["pairwise_weight"]),
                     "skip_penalty": penalties,
-                    "presence_penalty": {label: float(value) for label, value in presence.items()}}
+                    "presence_penalty": {label: float(value) for label, value in presence.items()},
+                    "single_item_labels": sorted(prepared.single_item_labels or [])}
     return {**table, "feature_scales": np.asarray(table["feature_scales"], np.float64),
             "features": np.asarray(table["features"], np.float32), "pairwise": pairwise}
 
