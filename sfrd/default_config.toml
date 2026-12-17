@@ -60,7 +60,7 @@ cells_on_shorter_side = 4  # regularizes
 # minimum number of pages with a transform to root for track to be considered valid
 min_support = 3
 # downscaled page size used for alignment, in pixels
-max_alignment_dim = 800
+max_alignment_dim = 1600
 
 [transform_propagation]
 # hop penalty when determining shortest paths
