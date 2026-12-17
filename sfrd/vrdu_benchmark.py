@@ -120,7 +120,7 @@ from .lineitems.inference import PreparedTraining, label_page_prepared
 from .lineitems.optimization import (chain_penalties, fields_after, fields_before, fit_model,
                                      skip_penalty_per_field, skipped_fields)
 from .lineitems.postprocessing import drop_small_line_items
-from .lineitems.potentials import BACKGROUND_LABEL, DEFAULT_KNN_WEIGHTS, min_line_item_fields
+from .lineitems.potentials import BACKGROUND_LABEL, BLANK_MAX_PAGES, DEFAULT_KNN_WEIGHTS, min_line_item_fields
 
 MODES = ("standard", "standarditem")
 
@@ -530,7 +530,11 @@ class RootModel:
     (PreparedTraining) of every mode. The training images are only needed to fit the models and are not kept.
     """
 
-    def __init__(self, training, modes, line_fields, standard_fields, options):
+    def __init__(self, training, modes, line_fields, standard_fields, options, blank_images=None):
+        """
+        blank_images: unlabeled page images in the root frame (the test pages aligned to the root), added to the blank
+        form of the unary content feature (see Annotator.root_model())
+        """
         self.root_shape = training[0]["image"].shape
         self.template_boxes = template_boxes([{"standard_boxes": page["standard_boxes"]} for page in training])
         # Only the first max_pooled templates are pooled (training is ordered from most to least inliers, the closest
@@ -544,7 +548,8 @@ class RootModel:
         prepared_kwargs = {"appearance": options["appearance"], "skip_penalty": options["skip_penalty"],
                            "per_field_skip": options["per_field_skip"],
                            "skip_prior_weight": options["skip_prior_weight"],
-                           "weights": {"landmarks": options.get("landmark_weight", DEFAULT_KNN_WEIGHTS["landmarks"])}}
+                           "weights": {"landmarks": options.get("landmark_weight", DEFAULT_KNN_WEIGHTS["landmarks"])},
+                           "blank_images": blank_images}
         self.prepared = {}
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
@@ -567,11 +572,15 @@ class RootModel:
 class Annotator:
     """Builds the page annotations of one split in root frames, with caches"""
 
-    def __init__(self, records, meta, cache_dir, pooled, unit="tokens", root_cache_size=2, landmarks=None):
+    def __init__(self, records, meta, cache_dir, pooled, unit="tokens", root_cache_size=2, landmarks=None,
+                 test_alignment=None):
         """
         pooled: {closest template: {training page: {"result": alignment of the page to the template}}}
         landmarks: {root: (n, 2) relative landmark positions in the root frame} (align_split()["landmarks"]). Every
             annotation in the frame of a root with landmarks gets them as "landmarks" (unary landmark count feature).
+        test_alignment: {test key: {"root", "result"}} (align_split()["test"]). The test pages of a root, warped into
+            its frame, are added to the pooled training pages for the blank form of the unary content feature (more
+            votes; with a single training page they are what tells print from writing). Only their images are used.
         root_cache_size: number of RootModels kept (least recently used ones are dropped). Test pages are given to
             the workers grouped by closest template, so a small cache is enough.
         """
@@ -582,6 +591,7 @@ class Annotator:
         self.standard_fields = standard_field_names(meta)
         self.pooled = pooled
         self.landmarks = landmarks or {}
+        self.test_alignment = test_alignment or {}
         self.root_cache_size = max(1, root_cache_size)
         self._labeled = {}
         self._root_models = collections.OrderedDict()
@@ -673,9 +683,24 @@ class Annotator:
             return self._root_models[root]
         while len(self._root_models) >= self.root_cache_size:
             self._root_models.popitem(last=False)
-        model = RootModel(self.training_set(root), modes, set(self.line_fields), self.standard_fields, options)
+        training = self.training_set(root)
+        max_pooled = options.get("max_pooled")
+        n_pooled = len(training[:max_pooled] if max_pooled else training)
+        # the blank form votes over the pooled training pages and the test pages of the root
+        blank_images = self.blank_test_images(root, training[0]["image"].shape, max(0, BLANK_MAX_PAGES - n_pooled))
+        model = RootModel(training, modes, set(self.line_fields), self.standard_fields, options,
+                          blank_images=blank_images)
         self._root_models[root] = model
         return model
+
+    def blank_test_images(self, root, root_shape, max_pages=BLANK_MAX_PAGES - 1):
+        """
+        Images of the test pages whose closest template is root, warped into its frame (most inliers first, at most
+        max_pages), for the blank form of the root. No annotations are used.
+        """
+        keys = sorted((key for key, value in self.test_alignment.items() if value["root"] == root),
+                      key=lambda key: (-self.test_alignment[key]["result"]["inlier_count"], key))[:max_pages]
+        return [RootFrame(self.test_alignment[key]["result"]).warp_image(self.image(key), root_shape) for key in keys]
 
     def ocr_page(self, filename, page):
         if filename not in self._ocr_pages:
@@ -1073,7 +1098,8 @@ def run_split(split_file, dataset_dir, meta, records, args):
     t_align = time.time() - t0
 
     annotator = Annotator(records, meta, cache_dir, alignment["pooled"], args.unit,
-                          root_cache_size=args.root_cache_size, landmarks=alignment.get("landmarks"))
+                          root_cache_size=args.root_cache_size, landmarks=alignment.get("landmarks"),
+                          test_alignment=test_alignment)
     _W.update(annotator=annotator, test_alignment=test_alignment, modes=args.standard_fields,
               options={"appearance": args.appearance, "glue": not args.no_glue, "drop_small": not args.keep_small,
                        "fit_time_limit": args.fit_time_limit,

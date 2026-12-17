@@ -10,7 +10,7 @@ from . import optimization
 from .inference import PreparedTraining, label_page_prepared
 from .optimization import fit_model
 from .potentials import (BACKGROUND_LABEL, ContentModel, blank_form, field_presence_penalties, fit_unary,
-                         ink_mask, ink_threshold, new_ink_fraction)
+                         ink_mask, ink_threshold, new_ink_fraction, training_blank_form)
 
 H, W = 200, 400
 
@@ -58,15 +58,35 @@ def test_blank_form_keeps_print_and_drops_writing():
         assert (blank[int((y + h / 2) * H), int((x + w / 2) * W)]) == 0
     for k in range(3):  # every page's writing is light on the other pages
         assert blank[int((0.12 + 0.2 * k) * H), int(0.35 * W)] == 255
-    assert blank_form([pages[0]["image"]]) is None
+    # a single page is its own blank form (all its ink, writing included); no pages, no blank form
+    single = blank_form([pages[0]["image"]], grow=1)
+    np.testing.assert_array_equal(single == 0, pages[0]["image"][:, :, 0] == 0)
+    assert blank_form([]) is None
 
 
-def test_blank_form_dark_fraction():
-    # 10 pages, a mark on 7 of them: below the default 80 % it is not template ink, at 70 % it is
-    images = [ink(blank_image(), (0.4, 0.4, 0.1, 0.1)) if k < 7 else blank_image() for k in range(10)]
+def test_blank_form_vote():
+    # 10 pages, a mark on k of them: template ink with a majority (more than half), or above ink_fraction
     centre = (int(0.45 * H), int(0.45 * W))
-    assert blank_form(images, grow=1)[centre] == 255
-    assert blank_form(images, dark_fraction=0.7, grow=1)[centre] == 0
+    for k, expected in [(5, 255), (6, 0)]:
+        images = [ink(blank_image(), (0.4, 0.4, 0.1, 0.1)) if i < k else blank_image() for i in range(10)]
+        assert blank_form(images, grow=1)[centre] == expected
+    images = [ink(blank_image(), (0.4, 0.4, 0.1, 0.1)) if i < 6 else blank_image() for i in range(10)]
+    assert blank_form(images, ink_fraction=0.7, grow=1)[centre] == 255
+
+
+def test_blank_form_outvotes_outlier_pages():
+    # 3 pages: one faded (no ink at all) and one misaligned by 20 pixels; the print of the other two still wins the
+    # vote with the faded one, and the misaligned page does not add a shifted copy of the print
+    good = [form_page([])["image"] for _ in range(2)]
+    faded = blank_image()
+    shifted = np.roll(form_page([])["image"], 20, axis=1)
+    blank = blank_form(good + [faded, shifted], grow=5)
+    x, y, w, h = PRINTED[0]
+    assert blank[int((y + h / 2) * H), int((x + w / 2) * W)] == 0  # 3 of 4 pages (dilated) have the print
+    assert blank[int((y + h / 2) * H), int((x + w) * W) + 15] == 255  # the shifted copy is only on 1 page
+    # a minimum over the pages (ink on every page) would have lost the print to the faded page
+    pages = good + [faded]
+    assert blank_form(pages, ink_fraction=0.99, grow=5)[int((y + h / 2) * H), int((x + w / 2) * W)] == 255
 
 
 def test_new_ink_fraction_and_misalignment():
@@ -96,8 +116,12 @@ def test_content_model_uses_new_ink():
 
 def test_content_model_single_page_and_constant():
     page = form_page([(0.3, 0.1, 0.1, 0.04)])
-    model = ContentModel([page], 0.5 / (0.15 * 0.04), None)  # no blank form: the density alone
-    assert model.feature_names == ["density"] and model.inputs(page).shape == (len(page["boxes"]), 1)
+    scale = 0.5 / (0.15 * 0.04)
+    # the page alone is its own blank form: no new ink on it, the ink terms get no weight
+    model = ContentModel([page], scale, None)
+    assert model.feature_names == ["density", "new_ink", "density_x_new_ink"]
+    assert model.inputs(page).shape == (len(page["boxes"]), 3) and not model.inputs(page)[:, 1].any()
+    assert model.summary()["coef"][1] == pytest.approx(0) and model.summary()["coef"][2] == pytest.approx(0)
     p = model.probability(model.inputs(page))
     assert p[-1] > 0.5 > p[:-1].max()
     only_background = form_page([], label=BACKGROUND_LABEL)
@@ -280,3 +304,53 @@ def test_new_ink_with_differently_exposed_pages():
     assert fraction[0] < 0.05 and fraction[1] > 0.95
     fixed = new_ink_fraction(test, [as_box((0.3, 0.7, 0.1, 0.04))], blank_form(pages, threshold=128), threshold=128)
     assert fixed[0] == 0  # the faint writing is not ink at a fixed 128
+
+
+# --- blank form with unlabeled pages --------------------------------------------------------------------------------
+
+def test_single_training_page_with_unlabeled_pages():
+    # one annotated page plus unlabeled pages of the template (e.g. aligned test pages) in the blank form: the
+    # annotated page's own writing is new ink, so the regression learns from it, even without any landmarks
+    page = form_page([(0.3, 0.3, 0.1, 0.04)])
+    page["landmarks"] = np.zeros((0, 2))
+    others = [form_page([(0.3, 0.5 + 0.1 * k, 0.1, 0.04)])["image"] for k in range(3)]
+    blank = training_blank_form([page], extra_images=others)
+    inputs_with = ContentModel([page], 1.0, blank).inputs(page)
+    assert inputs_with[-1, 1] > 0.95 and inputs_with[:-1, 1].max() < 0.05
+    model = ContentModel([page], 1.0, blank)
+    p = model.probability(model.inputs(page))
+    assert p[-1] > 0.5 > p[:-1].max()
+    assert model.summary()["coef"][1] > 0
+
+
+def test_prepared_training_blank_images():
+    pages = [form_page([(0.3, 0.3, 0.1, 0.04)])]
+    others = [form_page([(0.3, 0.5, 0.1, 0.04)])["image"], form_page([(0.3, 0.7, 0.1, 0.04)])["image"]]
+    prepared = PreparedTraining(pages, glue=False, appearance="none", blank_images=others)
+    blank = prepared.unit_unary.content.blank
+    np.testing.assert_array_equal(blank, training_blank_form(pages, extra_images=others))
+    assert blank[int(0.32 * H), int(0.35 * W)] == 255  # the training page's writing is not template ink
+
+
+def test_annotator_blank_test_images(monkeypatch):
+    vrdu = pytest.importorskip("sfrd.vrdu_benchmark")
+    ann = vrdu.Annotator.__new__(vrdu.Annotator)  # only the test image lookup, no dataset
+    ann.test_alignment = {("a", 0): {"root": "R", "result": None}, ("b", 0): {"root": "R", "result": None},
+                          ("c", 0): {"root": "S", "result": None}}
+    inliers = {("a", 0): 10, ("b", 0): 30, ("c", 0): 50}
+
+    class Frame:  # identity frame (the page images are already in the root frame)
+        def __init__(self, result):
+            pass
+
+        def warp_image(self, image, shape):
+            return image
+
+    monkeypatch.setattr(vrdu, "RootFrame", Frame)
+    for key, value in ann.test_alignment.items():
+        value["result"] = {"inlier_count": inliers[key]}
+    ann.image = lambda key: np.full((4, 4, 3), inliers[key], np.uint8)
+    images = ann.blank_test_images("R", (4, 4, 3))
+    assert [int(image[0, 0, 0]) for image in images] == [30, 10]  # the root's test pages, most inliers first
+    assert len(ann.blank_test_images("R", (4, 4, 3), max_pages=1)) == 1
+    assert ann.blank_test_images("T", (4, 4, 3)) == []

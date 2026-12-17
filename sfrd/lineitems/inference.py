@@ -37,11 +37,14 @@ class PreparedTraining:
     evidence: a field is filled with units whose unary loss (log P(background) - log P(field), summed over the units,
     minus the pairwise reward) is below its penalty, so a large one fills fields that are absent from the page.
     The blank form of the training pages (for the content feature of the unary potential) is computed once and shared
-    by the token and the unit level unary models.
+    by the token and the unit level unary models. blank_images: unlabeled pages of the template in the frame of the
+    training pages, added to the blank form (training_blank_form(extra_images=...)), e.g. aligned test pages when
+    there is a single training page.
     """
 
     def __init__(self, train_pages, glue=True, glue_min_prob=0.3, skip_penalty=5.0, per_field_skip=False,
-                 skip_prior_weight=1.0, presence_labels=None, presence_penalty=None, **unary_kwargs):
+                 skip_prior_weight=1.0, presence_labels=None, presence_penalty=None, blank_images=None,
+                 **unary_kwargs):
         self.glue, self.glue_min_prob = glue, glue_min_prob
         self.skip_penalty = skip_penalty
         self.presence_penalty = None
@@ -49,7 +52,8 @@ class PreparedTraining:
         if self.empty:
             return
         if "blank" not in unary_kwargs:
-            unary_kwargs = {**unary_kwargs, "blank": training_blank_form(train_pages, unary_kwargs.get("weights"))}
+            unary_kwargs = {**unary_kwargs, "blank": training_blank_form(train_pages, unary_kwargs.get("weights"),
+                                                                         extra_images=blank_images)}
         self.token_unary = fit_unary(train_pages, **unary_kwargs) if glue else None
         unit_pages = [glue_training_page(page) for page in train_pages] if glue else train_pages
         self.unit_unary = fit_unary(unit_pages, **unary_kwargs)

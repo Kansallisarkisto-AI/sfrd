@@ -46,8 +46,7 @@ BACKGROUND_LABEL = "background"
 # of the template component (see ContentModel): from the landmark density (stable visual features, i.e. alignment
 # landmarks, inside the box per box area, see landmark_density(); many landmarks mean printed template content) and the
 # new ink fraction (dark pixels of the box that the blank form of the component does not explain, see
-# new_ink_fraction(); handwritten or typed content) and their interaction, or the landmark density alone when the
-# component has a single training page. In 0..1, with a large weight, so that printed template text and written
+# new_ink_fraction(); handwritten or typed content) and their interaction. In 0..1, with a large weight, so that printed template text and written
 # content are far apart in the k-NN whatever their positions. The feature is only used when every training annotation
 # has "landmarks". The key keeps its old name so that --landmark_weight and saved feature tables still work.
 DEFAULT_KNN_WEIGHTS = {"x0": 1.0, "y0": 1.0, "x1": 1.0, "y1": 1.0, "w": 0.25, "h": 0.25, "hog": 0.4, "pca": 0.1,
@@ -63,13 +62,14 @@ MIN_LANDMARK_AREA = 1e-6
 # new ink (see blank_form(), new_ink_fraction()): gray levels at or below the ink threshold of the image are ink. The
 # threshold is chosen per image (see ink_mask()): INK_THRESHOLD "otsu" is Otsu's threshold of the image's gray levels,
 # clipped to INK_THRESHOLD_RANGE (so that a page with little ink, e.g. a blank page, does not get a threshold inside
-# the paper's own gray levels), or a number for a fixed threshold. A pixel of the blank form is template ink if it is
-# ink on at least BLANK_DARK_FRACTION of the pages (at least 2 pages are needed), and the template ink is grown by
-# BLANK_GROW pixels (square kernel) to tolerate residual misalignment. At most BLANK_MAX_PAGES pages (the first ones,
-# i.e. the closest templates) are used.
+# the paper's own gray levels), or a number for a fixed threshold. The blank form is a vote of the pages: the ink mask
+# of every page is dilated by BLANK_GROW pixels (square kernel, so that print that is misaligned by a few pixels still
+# overlaps), and a pixel is template ink if it is ink on more than BLANK_INK_FRACTION of the pages (a majority by
+# default). A page that is misaligned, faded or otherwise an outlier is outvoted instead of erasing the print, and the
+# writing of one page is outvoted by the others. At most BLANK_MAX_PAGES pages (the first ones) are used.
 INK_THRESHOLD = "otsu"
 INK_THRESHOLD_RANGE = (32, 200)
-BLANK_DARK_FRACTION = 0.8
+BLANK_INK_FRACTION = 0.5
 BLANK_GROW = 5
 BLANK_MAX_PAGES = 64
 
@@ -565,30 +565,33 @@ def ink_mask(image, shape=None, threshold=INK_THRESHOLD, clip=INK_THRESHOLD_RANG
     return gray <= ink_threshold(gray, threshold, clip)
 
 
-def blank_form(images, dark_fraction=BLANK_DARK_FRACTION, grow=BLANK_GROW, max_pages=BLANK_MAX_PAGES,
+def blank_form(images, ink_fraction=BLANK_INK_FRACTION, grow=BLANK_GROW, max_pages=BLANK_MAX_PAGES,
                threshold=INK_THRESHOLD):
     """
-    The blank form of aligned pages of one template (images in one frame, e.g. the pooled training pages warped into
-    the frame of their root): printed template ink is dark on (nearly) every page, written content only on its own
-    page. Every page is binarized with its own ink threshold (ink_mask()), and a pixel is template ink if it is ink on
-    at least m = ceil(dark_fraction * n) of the n pages (all of them for 2..4 pages at the default 0.8). The template
-    ink is then grown by grow pixels so that slightly misaligned print is still explained. Images are resized to the
-    size of the first one.
-    Returns a uint8 image, 0 for template ink and 255 elsewhere, or None with fewer than 2 images (no way to tell
-    print from writing).
+    The blank form of aligned pages of one template (images in one frame, e.g. the pooled training pages and the test
+    pages warped into the frame of their root): printed template ink is dark on (nearly) every page, written content
+    only on its own page. Every page is binarized with its own ink threshold (ink_mask()) and its ink is dilated by
+    grow pixels, so that print misaligned by up to about grow / 2 pixels still overlaps the print of the other pages.
+    A pixel is template ink if the fraction of pages that have (dilated) ink there is above ink_fraction: a majority
+    vote at the default 0.5, so that misaligned, faded or noisy pages are outvoted rather than erasing the print (as a
+    minimum or maximum over the pages would), and the writing of a page is outvoted by the pages that are blank there.
+    With 2 pages the vote needs both. Content that is at the same place on most pages (e.g. a stamp or a fill-in that
+    is always the same) counts as template ink. Images are resized to the size of the first one.
+    A single image is its own blank form: all its ink is template ink, written content included, so new ink can then
+    only be found on other pages (and is 0 on the image itself). To tell print from writing with one annotated page,
+    add other aligned pages of the template, e.g. unlabeled test pages (see training_blank_form()).
+    Returns a uint8 image, 0 for template ink and 255 elsewhere, or None without images.
     """
     images = [image for image in images if image is not None][:max_pages]
-    if len(images) < 2:
+    if not images:
         return None
     shape = images[0].shape[:2]
-    counts = np.zeros(shape, np.uint16)
+    kernel = np.ones((grow, grow), np.uint8) if grow > 1 else None
+    votes = np.zeros(shape, np.uint16)
     for image in images:
-        counts += ink_mask(image, shape, threshold)
-    m = min(len(images), max(1, int(np.ceil(dark_fraction * len(images) - 1e-9))))
-    blank = np.where(counts >= m, 0, 255).astype(np.uint8)
-    if grow > 1:
-        blank = cv2.erode(blank, np.ones((grow, grow), np.uint8))
-    return blank
+        mask = ink_mask(image, shape, threshold).astype(np.uint8)
+        votes += cv2.dilate(mask, kernel) if kernel is not None else mask
+    return np.where(votes > ink_fraction * len(images), 0, 255).astype(np.uint8)
 
 
 def new_ink_fraction(image, boxes, blank, threshold=INK_THRESHOLD):
@@ -626,11 +629,17 @@ def uses_content_feature(pooled_training_annotations, weights=None):
             all(ann.get("landmarks") is not None for ann in pooled_training_annotations))
 
 
-def training_blank_form(pooled_training_annotations, weights=None):
-    """blank_form() of the training page images if the content feature is used with them (else None)"""
+def training_blank_form(pooled_training_annotations, weights=None, extra_images=None):
+    """
+    blank_form() of the training page images, then extra_images (unlabeled pages of the same template in the same
+    frame, e.g. test pages aligned to the root: only their images are used), if the content feature is used with
+    these training pages (else None). The more pages, the better the vote separates print from writing; with a
+    single training page and no extra images, the page is its own blank form, and the new ink of its boxes is 0 (see
+    blank_form()).
+    """
     if not uses_content_feature(pooled_training_annotations, weights):
         return None
-    return blank_form([ann.get("image") for ann in pooled_training_annotations])
+    return blank_form([ann.get("image") for ann in pooled_training_annotations] + list(extra_images or []))
 
 
 class ContentModel:
@@ -638,16 +647,20 @@ class ContentModel:
     P(not background) of OCR boxes in the frame of one template component, a logistic regression fitted on the
     training boxes (background vs any field). Inputs, see inputs():
       d = landmark density / landmark_scale clipped to 0..1 (printed template content has many landmarks)
-      i = new ink fraction against the blank form of the training pages (written content is new ink)
-    and features [d, i, d * i]; with a single training page there is no blank form, and the feature is [d] alone.
+      i = new ink fraction against the blank form (written content is new ink)
+    and features [d, i, d * i]. blank: the blank form (training_blank_form(), which can add unlabeled pages of the
+    template); None makes it from the training page images. With a single training page and no other pages, the page
+    is its own blank form: i is 0 on every training box, so the fit gives i (and d * i) no weight.
     class_weight="balanced", so that the few field boxes are not swamped by the background boxes. If the training
     boxes have a single class, the probability is a constant (1 if they are all fields, else 0).
     """
 
     def __init__(self, pooled_training_annotations, landmark_scale, blank=None, C=1.0):
         self.landmark_scale = landmark_scale
+        if blank is None:
+            blank = blank_form([ann["image"] for ann in pooled_training_annotations])
         self.blank = blank
-        self.feature_names = ["density", "new_ink", "density_x_new_ink"] if blank is not None else ["density"]
+        self.feature_names = ["density", "new_ink", "density_x_new_ink"]
         X = np.vstack([self.inputs(ann) for ann in pooled_training_annotations])
         y = np.array([box["label"] != BACKGROUND_LABEL for ann in pooled_training_annotations for box in ann["boxes"]])
         self.model, self.constant = None, None
@@ -664,8 +677,6 @@ class ContentModel:
             raise ValueError("the unary model uses landmark counts (the training pages have \"landmarks\"), "
                              "but the test annotation has no \"landmarks\"")
         d = np.minimum(density / self.landmark_scale, 1.0)
-        if self.blank is None:
-            return d[:, None]
         i = new_ink_fraction(annotation["image"], annotation["boxes"], self.blank)
         return np.stack([d, i, d * i], axis=1)
 
@@ -695,10 +706,9 @@ def unary_potential(test_annotation, pooled_training_annotations, k=3, weights=N
     landmark_counts()) and weights["landmarks"] > 0, the content probability of the box is one more feature (see
     ContentModel): P(not background) of a logistic regression fitted on the training boxes, from the landmark density
     (landmark_density() divided by the LANDMARK_SCALE_PERCENTILE of the training boxes' densities, clipped to 0..1)
-    and, with at least two training pages, the new ink fraction against their blank form (new_ink_fraction()) and the
-    interaction of the two. The test annotation then needs "landmarks" too, and its image in the frame of the training
+    and the new ink fraction against the blank form (new_ink_fraction()) and the interaction of the two. The test annotation then needs "landmarks" too, and its image in the frame of the training
     pages. Set weights={"landmarks": 0} to turn it off.
-    blank: the blank form of the training pages (training_blank_form()), if already computed; None computes it.
+    blank: the blank form (training_blank_form()), if already computed; None computes it from the training pages.
     appearance: "hog" (no fitting, works with any number of training boxes),
                 "pca" (default, PCA fitted on training crops, falls back to HoG with a warning if there are fewer than
                 min_pca_samples training boxes) or "none"
@@ -782,8 +792,8 @@ class UnaryModel:
         # have them too). Densities (landmarks per box area) are scaled so that the LANDMARK_SCALE_PERCENTILE of the
         # training boxes' densities is 1, then clipped to 0..1. If that percentile is 0 (most training boxes have no
         # landmark), the largest training density is 1 instead. A logistic regression of background vs field on the
-        # scaled density and (with at least two training pages) the new ink fraction against the blank form of the
-        # training pages and their interaction gives P(not background), the k-NN feature (see ContentModel)
+        # scaled density, the new ink fraction against the blank form and their interaction gives P(not background),
+        # the k-NN feature (see ContentModel)
         self.use_landmarks = uses_content_feature(pooled_training_annotations, weights)
         if self.use_landmarks:
             train_density = np.concatenate([landmark_density(ann) for ann in pooled_training_annotations])
