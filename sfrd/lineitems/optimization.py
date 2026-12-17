@@ -135,7 +135,7 @@ def prune_dominated_edges(edges, U, line_labels, before, after, unary_weight, sk
     return [edge for edge, ok_edge in zip(edges, ok.tolist()) if ok_edge]
 
 
-def fit_model(unary_potentials, pairwise_potentials, unary_weight=1.0, pairwise_weight=0.02, pair_top_k=250,
+def fit_model(unary_potentials, pairwise_potentials, unary_weight=1.0, pairwise_weight=0.3, pair_top_k=250,
               skip_penalty=1.0, prune_margin=1.0, time_limit=None, return_edges=False, presence_penalty=None,
               single_item_labels=None):
     """
