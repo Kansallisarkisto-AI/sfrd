@@ -4,7 +4,7 @@
 # passed to the potentials and are only used afterwards as ground truth for scoring.
 # Training can be limited to a number of pages and line items per page, down to one page with one line item
 # (the tokens of removed line items are removed from the page, as if it had fewer rows).
-# test_minimal_sample() also checks every appearance mode with one line item and no other boxes (too few for PCA).
+# test_minimal_sample() also checks the unary potential with one line item and no other boxes.
 # Raw VRDU pages are used as is (pages of one document share a template, in practice they would be aligned with SfRD first).
 # By default OCR sub-tokens are glued into words before the potentials (training pages with their annotations, the
 # test page with a token level unary potential, see sfrd/lineitems/preprocessing.py), and fitted line items with fewer
@@ -12,7 +12,7 @@
 # Line items are scored by exact string matching of every field against the annotated VRDU texts.
 #
 # Usage: python -m sfrd.lineitems.tests /path/to/vrdu/ad-buy-form [--seed 0] [--runs 1] [--unit tokens]
-#            [--appearance hog] [--train_pages N] [--train_line_items M] [--no_glue] [--glue_min_prob 0.3] [--keep_small]
+#            [--train_pages N] [--train_line_items M] [--no_glue] [--glue_min_prob 0.3] [--keep_small]
 #            [--benchmark]
 
 import argparse
@@ -217,14 +217,14 @@ def format_scores(scores):
             f"precision {precision:.3f}, recall {recall:.3f}, F1 {f1:.3f}")
 
 
-def test_potentials(dataset_dir, documents, rng, max_pages=None, max_line_items=None, appearance="hog", glue=True,
+def test_potentials(dataset_dir, documents, rng, max_pages=None, max_line_items=None, glue=True,
                     glue_min_prob=0.3, drop_small=True):
     filename, pages = rng.choice(documents)
     pages = add_images(dataset_dir, pages)
     test_page = rng.choice(pages)
     train_pages = limit_training([page for page in pages if page is not test_page], max_pages, max_line_items)
 
-    scores = evaluate(test_page, train_pages, appearance=appearance, glue=glue, glue_min_prob=glue_min_prob,
+    scores = evaluate(test_page, train_pages, glue=glue, glue_min_prob=glue_min_prob,
                       drop_small=drop_small)
     print(f"{filename} page {test_page['page']} (trained on {len(train_pages)} pages, "
           f"{sum(len(page['line_items']) for page in train_pages)} line items): {len(test_page['boxes'])} units, "
@@ -233,9 +233,8 @@ def test_potentials(dataset_dir, documents, rng, max_pages=None, max_line_items=
     return scores
 
 
-def benchmark(dataset_dir, documents, rng, runs, appearances=("hog", "pca", "none"),
-              scenarios=((None, None), (1, None), (1, 1)), glue=True, glue_min_prob=0.3, drop_small=True):
-    """Compare appearance modes with all / limited training (max pages, max line items) on the same random test pages"""
+def benchmark(dataset_dir, documents, rng, runs, scenarios=((None, None), (1, None), (1, 1)), glue=True, glue_min_prob=0.3, drop_small=True):
+    """Compare all / limited training (max pages, max line items) on the same random test pages"""
     cases = []
     for filename, pages in rng.sample(documents, min(runs, len(documents))):
         pages = add_images(dataset_dir, pages)
@@ -245,21 +244,19 @@ def benchmark(dataset_dir, documents, rng, runs, appearances=("hog", "pca", "non
     print(f"benchmark on {len(cases)} documents (fraction correct: unary fields, unary background, pairwise best partner, "
           "labeling fields, labeling background, labeling pairs; line item F1)")
     for max_pages, max_line_items in scenarios:
-        for appearance in appearances:
-            with warnings.catch_warnings():
-                warnings.simplefilter("ignore")
-                scores = sum(evaluate(test_page, limit_training(train_pages, max_pages, max_line_items),
-                                      appearance=appearance, glue=glue, glue_min_prob=glue_min_prob,
-                                      drop_small=drop_small)
-                             for test_page, train_pages in cases)
-            print(f"  pages {max_pages or 'all'}, line items {max_line_items or 'all'}, {appearance:4s}: "
-                  f"{scores[0] / scores[1]:.3f} {scores[2] / scores[3]:.3f} {scores[4] / scores[5]:.3f}  "
-                  f"{scores[6] / scores[7]:.3f} {scores[8] / scores[9]:.3f} {scores[10] / scores[11]:.3f}  "
-                  f"{line_item_f1(scores)[2]:.3f}")
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            scores = sum(evaluate(test_page, limit_training(train_pages, max_pages, max_line_items),
+                                  glue=glue, glue_min_prob=glue_min_prob, drop_small=drop_small)
+                         for test_page, train_pages in cases)
+        print(f"  pages {max_pages or 'all'}, line items {max_line_items or 'all'}: "
+              f"{scores[0] / scores[1]:.3f} {scores[2] / scores[3]:.3f} {scores[4] / scores[5]:.3f}  "
+              f"{scores[6] / scores[7]:.3f} {scores[8] / scores[9]:.3f} {scores[10] / scores[11]:.3f}  "
+              f"{line_item_f1(scores)[2]:.3f}")
 
 
 def test_minimal_sample(dataset_dir, documents, rng):
-    """One training page with one line item and nothing else on it: every appearance mode must still work"""
+    """One training page with one line item and nothing else on it: the unary potential must still work"""
     filename, pages = rng.choice(documents)
     pages = add_images(dataset_dir, pages[:2])
     train = limit_training(pages[:1], 1, 1)
@@ -268,12 +265,8 @@ def test_minimal_sample(dataset_dir, documents, rng):
 
     pairs = allowed_pairs(train)
     P = pairwise_potential(test, train)
-    for appearance in ("hog", "pca", "none"):
-        with warnings.catch_warnings(record=True) as caught:
-            warnings.simplefilter("always")
-            U, labels = unary_potential(test, train, appearance=appearance)
-        #check_potentials(U, labels, P, pairs, len(test["boxes"]))
-        assert (appearance == "pca") == bool(caught)  # PCA is skipped with a warning
+    U, labels = unary_potential(test, train)
+    #check_potentials(U, labels, P, pairs, len(test["boxes"]))
     print(f"minimal sample ok ({filename}: {len(train[0]['boxes'])} training boxes, {len(labels)} labels)")
 
 def main():
@@ -282,7 +275,6 @@ def main():
     parser.add_argument("--seed", type=int, default=None)
     parser.add_argument("--runs", type=int, default=1, help="number of random documents to test")
     parser.add_argument("--unit", default="tokens", help="OCR unit to classify: tokens | lines | paragraphs | blocks")
-    parser.add_argument("--appearance", default="hog", help="appearance features: hog | pca | none")
     parser.add_argument("--train_pages", type=int, default=None, help="max number of training pages")
     parser.add_argument("--train_line_items", type=int, default=None, help="max number of line items per training page")
     parser.add_argument("--no_glue", action="store_true",
@@ -292,7 +284,7 @@ def main():
     parser.add_argument("--keep_small", action="store_true",
                         help="keep fitted line items with fewer fields than any training line item")
     parser.add_argument("--benchmark", action="store_true",
-                        help="compare appearance modes with all training pages, 1 page, and 1 page with 1 line item")
+                        help="compare all training pages, 1 page, and 1 page with 1 line item")
     args = parser.parse_args()
 
     rng = random.Random(args.seed)
@@ -309,7 +301,7 @@ def main():
     totals = np.zeros(15, dtype=int)
     for _ in range(args.runs):
         totals += test_potentials(args.dataset_dir, documents, rng, args.train_pages, args.train_line_items,
-                                  args.appearance, not args.no_glue, args.glue_min_prob, not args.keep_small)
+                                  not args.no_glue, args.glue_min_prob, not args.keep_small)
 
     if args.runs > 1:
         print("total: " + format_scores(totals))

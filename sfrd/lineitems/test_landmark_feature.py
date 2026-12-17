@@ -112,7 +112,7 @@ NO_GEOMETRY = {"x0": 0, "y0": 0, "x1": 0, "y1": 0, "w": 0, "h": 0}
 
 
 def test_unary_uses_landmark_feature():
-    model = fit_unary(_training(), k=3, appearance="none", weights={**NO_GEOMETRY, "landmarks": 1.0},
+    model = fit_unary(_training(), k=3, weights={**NO_GEOMETRY, "landmarks": 1.0},
                       label_balance=0)
     assert model.use_landmarks
     # 95th percentile of the training densities: 0, or 4 landmarks / (0.05 * 0.02) area
@@ -140,27 +140,27 @@ def test_unary_landmark_scale_fallback():
         page["landmarks"] = np.zeros((0, 2))
     b = pages[0]["boxes"][1]
     pages[0]["landmarks"] = np.array([[b["x"] + 0.01, b["y"] + 0.01]])
-    model = fit_unary(pages, appearance="none", weights={"landmarks": 1.0})
+    model = fit_unary(pages, weights={"landmarks": 1.0})
     assert model.landmark_scale == pytest.approx(1 / (0.05 * 0.02))
     # no landmark anywhere: scale 1 (all features 0)
     for page in pages:
         page["landmarks"] = np.zeros((0, 2))
-    assert fit_unary(pages, appearance="none", weights={"landmarks": 1.0}).landmark_scale == 1.0
+    assert fit_unary(pages, weights={"landmarks": 1.0}).landmark_scale == 1.0
 
 
 def test_unary_landmark_feature_off():
     weights = {**NO_GEOMETRY, "landmarks": 1.0}
     test = {"image": np.full((200, 200, 3), 255, np.uint8), "boxes": [{"x": 0.3, "y": 0.3, "w": 0.05, "h": 0.02}]}
     # training pages without landmarks: off, and test pages need none
-    model = fit_unary(_training(landmarks=False), appearance="none", weights=weights)
+    model = fit_unary(_training(landmarks=False), weights=weights)
     assert not model.use_landmarks
     model(test)
     # weight 0: off
-    model = fit_unary(_training(), appearance="none", weights={"landmarks": 0})
+    model = fit_unary(_training(), weights={"landmarks": 0})
     assert not model.use_landmarks
     model(test)
     # used in training, missing on the test page: error rather than counts of 0
-    model = fit_unary(_training(), appearance="none", weights=weights)
+    model = fit_unary(_training(), weights=weights)
     with pytest.raises(ValueError, match="landmarks"):
         model(test)
 
@@ -172,7 +172,7 @@ def test_unary_landmarks_survive_gluing():
     assert glue_training_page(page)["landmarks"] is page["landmarks"]
     test = {"image": page["image"], "boxes": [{"x": 0.3, "y": 0.3, "w": 0.05, "h": 0.02, "glued": False}],
             "landmarks": page["landmarks"]}
-    model = fit_unary(_training(), appearance="none")
+    model = fit_unary(_training())
     glued = glue_test_annotation(test, None, unary=lambda a, _: model(a))
     assert glued["landmarks"] is page["landmarks"]
 

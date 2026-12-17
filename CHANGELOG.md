@@ -6,6 +6,9 @@ The project previously used date-based versioning, but is using version numbers 
 
 ## Unreleased
 
+### Removed
+- Appearance features (HoG and PCA of image crops) from the unary k-NN: `unary_potential()`, `fit_unary()` and `UnaryModel` no longer take `appearance`, `crop_box`, `crop_size`, `hog_cell`, `pca_components` or `min_pca_samples`, and `DEFAULT_KNN_WEIGHTS` has no `hog` or `pca` key. The k-NN features are the box geometry and the content feature. `box_crop()` and `hog_features()` are removed (also from the `sfrd.lineitems` exports), as are the `--appearance` options of the VRDU benchmark and `sfrd.lineitems.tests`, and `appearance` in the benchmark's prediction metadata and `--save_knn` tables. (The PCA prefiltering of page alignment is unchanged.)
+
 ### Added
 - `fit_model(..., single_item_labels={labels})`: at most one line item per page made of these labels (at most one chain may start at a unit with one of them). Their edges are not pruned by `prune_dominated_edges(keep_labels=...)`, since removing an edge splits a chain in two. `PreparedTraining(single_item_labels=...)`. The VRDU benchmark's standarditem mode uses it for the standard fields (and their aliases), so a page gets at most one standard field line item; the `--save_knn` training tables have `pairwise.single_item_labels`.
 - `fit_model(..., presence_penalty={label: penalty})`: fields that are expected once per page are charged their penalty when no unit has them, whether or not a line item exists, and the chains charge them nothing (`optimization.chain_penalties()`). Previously a page with no standard field line item paid nothing, and a partial one paid for every missing field, so pages where one standard field was hard to find were cheaper with all of them as background. `potentials.field_presence_penalties()` scales the penalty by the fraction of training pages with the field; `PreparedTraining(presence_labels=..., presence_penalty=...)`.

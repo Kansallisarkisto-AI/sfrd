@@ -75,9 +75,9 @@
 # k-NN features (--save_knn): <output_dir>/<mode>/<split name>-<eval set>_knn.pkl.gz (gzip pickle of plain dicts,
 # lists and numpy arrays) with the unary k-NN of the (glued) units of every predicted page, for inspection (e.g. with
 # the VRDU viewer):
-#   {"meta": {"split", "eval_set", "mode", "unit", "appearance", "glue", "format": 1},
+#   {"meta": {"split", "eval_set", "mode", "unit", "glue", "format": 1},
 #    "training": {root key: UnaryModel.training_table() of the root's model of this mode: "feature_names",
-#                 "feature_scales" (column = raw feature * scale), "labels", "k", "appearance", "weights",
+#                 "feature_scales" (column = raw feature * scale), "labels", "k", "weights",
 #                 "landmark_scale", "boxes" ([{"key", "label", "text", "x", "y", "w", "h"}] in the root frame),
 #                 "features" ((n_train, n_features) float32)},
 #    "pages": {page key: {"root", "units" ([{"text", "box": [x, y, w, h] in the root frame,
@@ -547,7 +547,7 @@ class RootModel:
         # smallest number of fields of a real training line item, for dropping small fitted line items in the
         # standarditem mode (the standard field line items are not counted)
         self.line_min_fields = min_line_item_fields(pooled)
-        prepared_kwargs = {"appearance": options["appearance"], "skip_penalty": options["skip_penalty"],
+        prepared_kwargs = {"skip_penalty": options["skip_penalty"],
                            "per_field_skip": options["per_field_skip"],
                            "skip_prior_weight": options["skip_prior_weight"],
                            "weights": {"landmarks": options.get("landmark_weight", DEFAULT_KNN_WEIGHTS["landmarks"])},
@@ -1105,7 +1105,7 @@ def run_split(split_file, dataset_dir, meta, records, args):
                           root_cache_size=args.root_cache_size, landmarks=alignment.get("landmarks"),
                           test_alignment=test_alignment)
     _W.update(annotator=annotator, test_alignment=test_alignment, modes=args.standard_fields,
-              options={"appearance": args.appearance, "glue": not args.no_glue, "drop_small": not args.keep_small,
+              options={"glue": not args.no_glue, "drop_small": not args.keep_small,
                        "fit_time_limit": args.fit_time_limit,
                        "association_overlap_threshold": args.association_overlap_threshold,
                        "clip_min_token_fraction": args.clip_min_token_fraction,
@@ -1166,7 +1166,7 @@ def run_split(split_file, dataset_dir, meta, records, args):
         out_dir = Path(args.output_dir) / mode
         out_dir.mkdir(parents=True, exist_ok=True)
         payload = {"meta": {"method": f"sfrd-{mode}", "split": split_name, "unit": args.unit,
-                            "appearance": args.appearance, "standard_fields": mode, "eval_set": args.eval_set,
+                            "standard_fields": mode, "eval_set": args.eval_set,
                             "max_pooled": args.max_pooled, "skip_penalty": args.skip_penalty,
                             "per_field_skip": not args.uniform_skip_penalty,
                             "skip_prior_weight": args.skip_prior_weight, "standard_copy": args.standard_copy,
@@ -1178,7 +1178,7 @@ def run_split(split_file, dataset_dir, meta, records, args):
             json.dump(payload, f)
         if args.save_knn:
             knn = {"meta": {"split": split_name, "eval_set": args.eval_set, "mode": mode, "unit": args.unit,
-                            "appearance": args.appearance, "glue": not args.no_glue, "format": 1},
+                            "glue": not args.no_glue, "format": 1},
                    "training": {}, "pages": {}}
             for key, pred in predictions.items():
                 if mode in pred.get("knn", {}):
@@ -1249,7 +1249,6 @@ def main():
     parser.add_argument("--root_cache_size", type=int, default=2,
                         help="closest templates whose prepared training set (models, regions) a worker keeps")
     parser.add_argument("--unit", default="tokens", help="OCR unit: tokens | lines | paragraphs | blocks")
-    parser.add_argument("--appearance", default="pca", help="unary appearance features: hog | pca | none")
     parser.add_argument("--no_glue", action="store_true", help="do not glue OCR sub-tokens into words")
     parser.add_argument("--keep_small", action="store_true",
                         help="keep fitted line items with fewer fields than any training line item")

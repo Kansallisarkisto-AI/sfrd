@@ -152,10 +152,10 @@ def test_unary_content_feature_finds_moved_writing():
     test_page = form_page([moved])
     test = {"image": test_page["image"], "boxes": [as_box(moved)],
             "landmarks": test_page["landmarks"]}
-    without = fit_unary(train, k=3, appearance="none", weights={"landmarks": 0})
+    without = fit_unary(train, k=3, weights={"landmarks": 0})
     U, labels = without(test)
     assert labels[U[0].argmax()] == BACKGROUND_LABEL
-    model = fit_unary(train, k=3, appearance="none")
+    model = fit_unary(train, k=3)
     assert model.use_landmarks and model.content.blank is not None
     U, labels = model(test)
     assert labels[U[0].argmax()] == "field"
@@ -165,7 +165,7 @@ def test_unary_content_feature_finds_moved_writing():
 
 def test_unary_content_needs_test_landmarks():
     train = [form_page([(0.3, 0.3, 0.1, 0.04)]) for _ in range(2)]
-    model = fit_unary(train, appearance="none")
+    model = fit_unary(train)
     with pytest.raises(ValueError, match="landmarks"):
         model({"image": blank_image(), "boxes": [as_box((0.3, 0.3, 0.1, 0.04))]})
 
@@ -269,11 +269,10 @@ def test_prepared_training_presence_and_shared_blank():
             box["segments"] = []
         page["line_items"] = [page["boxes"][-3:]]
         pages.append(page)
-    prepared = PreparedTraining(pages, glue=True, skip_penalty=5.0, per_field_skip=True, presence_labels={"A", "B"},
-                                appearance="none")
+    prepared = PreparedTraining(pages, glue=True, skip_penalty=5.0, per_field_skip=True, presence_labels={"A", "B"})
     assert prepared.presence_penalty == pytest.approx({"A": 5.0, "B": 5.0})
     assert prepared.unit_unary.content.blank is prepared.token_unary.content.blank is not None
-    assert PreparedTraining(pages, glue=False, appearance="none").presence_penalty is None
+    assert PreparedTraining(pages, glue=False).presence_penalty is None
     test = form_page([(0.3, 0.3, 0.06, 0.04), (0.37, 0.3, 0.06, 0.04)])  # only A is written
     test = {"image": test["image"], "landmarks": test["landmarks"],
             "boxes": [{**as_box((b["x"], b["y"], b["w"], b["h"])), "segments": [], "glued": False}
@@ -340,7 +339,7 @@ def test_single_training_page_with_unlabeled_pages():
 def test_prepared_training_blank_images():
     pages = [form_page([(0.3, 0.3, 0.1, 0.04)])]
     others = [form_page([(0.3, 0.5, 0.1, 0.04)])["image"], form_page([(0.3, 0.7, 0.1, 0.04)])["image"]]
-    prepared = PreparedTraining(pages, glue=False, appearance="none", blank_images=others)
+    prepared = PreparedTraining(pages, glue=False, blank_images=others)
     blank = prepared.unit_unary.content.blank
     np.testing.assert_array_equal(blank, training_blank_form(pages, extra_images=others))
     assert blank[int(0.32 * H), int(0.35 * W)] == 255  # the training page's writing is not template ink

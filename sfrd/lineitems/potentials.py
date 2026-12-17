@@ -15,16 +15,13 @@
 # Potentials are log probabilities (or log densities).
 #
 # Works down to one training page with a single line item: offset spreads fall back on a prior,
-# k is capped by the number of training boxes, HoG appearance features need no fitting,
-# and PCA appearance features are replaced with HoG (with a warning) when there are too few training boxes.
+# and k is capped by the number of training boxes.
 
-import warnings
 
 import cv2
 import numpy as np
 from conjugate.distributions import NormalInverseGamma, StudentT
 from conjugate.models import normal, normal_predictive
-from sklearn.decomposition import PCA
 from sklearn.linear_model import LogisticRegression
 from sklearn.neighbors import NearestNeighbors
 
@@ -36,12 +33,9 @@ BACKGROUND_LABEL = "background"
 
 # multiplier weights for the k-NN features in unary_potential()
 # x0, y0 (top left corner), x1, y1 (bottom right corner) and w, h (width and height) are relative to page size.
-# Appearance features have roughly unit scale: HoG vectors are block normalized,
-# PCA features are whitened and then globally rescaled to unit total variance. Only the weight of the chosen appearance mode is used.
 # y0, y1 could be weighted down because line item rows move vertically (the table can also start at a different height on
-# different pages). Position differences are ~0.01-0.1, so appearance weights are small.
-# Defaults were chosen on raw VRDU ad-buy form pages (tokens, default crop window, label_balance 0.5;
-# the PCA weight was chosen without label balance)
+# different pages). Position differences are ~0.01-0.1.
+# Defaults were chosen on raw VRDU ad-buy form pages (tokens, label_balance 0.5)
 # landmarks: the content probability of the box, P(not background) of a logistic regression fitted on the training boxes
 # of the template component (see ContentModel): from the landmark density (stable visual features, i.e. alignment
 # landmarks, inside the box per box area, see landmark_density(); many landmarks mean printed template content) and the
@@ -49,8 +43,7 @@ BACKGROUND_LABEL = "background"
 # box, see new_ink_fraction(); handwritten or typed content) and their interaction. In 0..1, with a large weight, so that printed template text and written
 # content are far apart in the k-NN whatever their positions. The feature is only used when every training annotation
 # has "landmarks". The key keeps its old name so that --landmark_weight and saved feature tables still work.
-DEFAULT_KNN_WEIGHTS = {"x0": 1.0, "y0": 1.0, "x1": 1.0, "y1": 1.0, "w": 0.25, "h": 0.25, "hog": 0.4, "pca": 0.1,
-                       "landmarks": 2.0}
+DEFAULT_KNN_WEIGHTS = {"x0": 1.0, "y0": 1.0, "x1": 1.0, "y1": 1.0, "w": 0.25, "h": 0.25, "landmarks": 2.0}
 
 # percentile of the training boxes' landmark densities that is mapped to 1 by the landmark feature (larger ones clip)
 LANDMARK_SCALE_PERCENTILE = 95
@@ -413,33 +406,6 @@ def fit_pairwise(pooled_training_annotations, min_std=0.005, prior_std=PRIOR_OFF
     return potential
 
 
-def box_crop(image, box, crop_box=(0.3, 0.06), size=(64, 16)):
-    """
-    Grayscale crop of a fixed size window centered on the box, the same size for all boxes so that the crops are
-    aligned for appearance features. The window is much larger than a token (typically 0.02 x 0.01 of the page),
-    so it captures context: neighbouring words, column and line above/below.
-    crop_box: window (width, height) relative to page size. size: output (width, height) in pixels.
-    Returns the crop resized to size, uint8 (outside the page is filled by replicating the border)
-    """
-    H, W = image.shape[:2]
-    window = (max(1, round(crop_box[0] * W)), max(1, round(crop_box[1] * H)))
-    center = ((box["x"] + box["w"] / 2) * W, (box["y"] + box["h"] / 2) * H)
-    crop = cv2.getRectSubPix(image, window, center)
-    if crop.ndim == 3:
-        crop = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
-    return cv2.resize(crop, size, interpolation=cv2.INTER_AREA)
-
-
-def hog_features(crops, size=(64, 16), cell=8):
-    """
-    HoG of each crop (blocks of 2 x 2 cells, 9 orientations), L2 normalized per crop. Needs no training data.
-    size must be a multiple of cell and at least 2 cells in both directions
-    """
-    hog = cv2.HOGDescriptor(size, (2 * cell, 2 * cell), (cell, cell), (cell, cell), 9)
-    features = np.array([hog.compute(crop).ravel() for crop in crops]).reshape(len(crops), -1)
-    return features / np.maximum(np.linalg.norm(features, axis=1, keepdims=True), 1e-12)
-
-
 def class_balance_weights(train_labels, labels, label_balance):
     """
     Inverse class size weights for k-NN votes: weight[a] = n_a ** -label_balance, where n_a is the number of training
@@ -694,14 +660,12 @@ class ContentModel:
                 "intercept": float(self.model.intercept_[0]), "constant": None}
 
 
-def unary_potential(test_annotation, pooled_training_annotations, k=3, weights=None, appearance="pca",
-                    crop_box=(0.3, 0.06), crop_size=(64, 16), hog_cell=8, pca_components=16, min_pca_samples=32,
-                    smoothing=0.01, label_balance=0.0, blank=None):
+def unary_potential(test_annotation, pooled_training_annotations, k=3, weights=None, smoothing=0.01,
+                    label_balance=0.0, blank=None):
     """
     Calculate unary potential for different possible labels of bounding boxes in test_annotation based on k-NN to the training annotation
 
-    k-NN features: top left corner (x0, y0), bottom right corner (x1, y1), width and height (w, h) and appearance of a fixed size image crop around
-    the box (see box_crop()), each multiplied by its weight (weights overrides DEFAULT_KNN_WEIGHTS key by key).
+    k-NN features: top left corner (x0, y0), bottom right corner (x1, y1), width and height (w, h), each multiplied by its weight (weights overrides DEFAULT_KNN_WEIGHTS key by key).
     If every training annotation has "landmarks" (stable visual features of the root template, see
     landmark_counts()) and weights["landmarks"] > 0, the content probability of the box is one more feature (see
     ContentModel): P(not background) of a logistic regression fitted on the training boxes, from the landmark density
@@ -709,9 +673,6 @@ def unary_potential(test_annotation, pooled_training_annotations, k=3, weights=N
     and the new ink fraction against the blank form (new_ink_fraction()) and the interaction of the two. The test annotation then needs "landmarks" too, and its image in the frame of the training
     pages. Set weights={"landmarks": 0} to turn it off.
     blank: the blank form (training_blank_form()), if already computed; None computes it from the training pages.
-    appearance: "hog" (no fitting, works with any number of training boxes),
-                "pca" (default, PCA fitted on training crops, falls back to HoG with a warning if there are fewer than
-                min_pca_samples training boxes) or "none"
     label_balance: optional inverse class size weighting of the neighbour votes (see class_balance_weights()).
                    0 (default) is plain inverse distance k-NN. With label_balance > 0 every neighbour's vote is also
                    multiplied by (size of its label) ** -label_balance, so that the dominant BACKGROUND_LABEL (and
@@ -719,16 +680,14 @@ def unary_potential(test_annotation, pooled_training_annotations, k=3, weights=N
 
     Returns: (U, labels) where U[p, a] is the log probability of box p having label labels[a], shape (n_boxes, n_labels)
     """
-    return fit_unary(pooled_training_annotations, k=k, weights=weights, appearance=appearance, crop_box=crop_box,
-                     crop_size=crop_size, hog_cell=hog_cell, pca_components=pca_components,
-                     min_pca_samples=min_pca_samples, smoothing=smoothing,
+    return fit_unary(pooled_training_annotations, k=k, weights=weights, smoothing=smoothing,
                      label_balance=label_balance, blank=blank)(test_annotation)
 
 
 def fit_unary(pooled_training_annotations, **kwargs):
     """
-    The training side of unary_potential() (same keyword arguments), done once: training crops, appearance features
-    (and PCA), the k-NN index and the vote weights. Returns a UnaryModel; model(test_annotation) gives the same
+    The training side of unary_potential() (same keyword arguments), done once: training features (and the content
+    model), the k-NN index and the vote weights. Returns a UnaryModel; model(test_annotation) gives the same
     (U, labels) as unary_potential(test_annotation, pooled_training_annotations, **kwargs).
     """
     return UnaryModel(pooled_training_annotations, **kwargs)
@@ -737,9 +696,8 @@ def fit_unary(pooled_training_annotations, **kwargs):
 class UnaryModel:
     """Fitted unary potential, see fit_unary()"""
 
-    def __init__(self, pooled_training_annotations, k=3, weights=None, appearance="pca", crop_box=(0.3, 0.06),
-                 crop_size=(64, 16), hog_cell=8, pca_components=16, min_pca_samples=32, smoothing=0.01,
-                 label_balance=0.0, blank=None):
+    def __init__(self, pooled_training_annotations, k=3, weights=None, smoothing=0.01, label_balance=0.0,
+                 blank=None):
         if label_balance < 0:
             raise ValueError(f"label_balance must be >= 0, got {label_balance}")
         unknown = set(weights or {}) - set(DEFAULT_KNN_WEIGHTS)
@@ -748,7 +706,7 @@ class UnaryModel:
                              "(the geometry features are x0, y0, x1, y1, w, h; x, y are now x0, y0)")
         self.weights = weights = {**DEFAULT_KNN_WEIGHTS, **(weights or {})}
         self.labels = labels = label_list(pooled_training_annotations)
-        self.crop_box, self.crop_size, self.hog_cell, self.smoothing = crop_box, crop_size, hog_cell, smoothing
+        self.smoothing = smoothing
 
         # training boxes are all labeled boxes of the training pages, including background
         train = [(ann["image"], box) for ann in pooled_training_annotations for box in ann["boxes"]]
@@ -759,34 +717,12 @@ class UnaryModel:
         self.train_boxes = [{"key": ann.get("key"), "label": box["label"], "text": box.get("text", ""),
                              "x": float(box["x"]), "y": float(box["y"]), "w": float(box["w"]), "h": float(box["h"])}
                             for ann in pooled_training_annotations for box in ann["boxes"]]
-        self.appearance, self.use_landmarks, self.n_appearance, self.content = appearance, False, 0, None
+        self.use_landmarks, self.content = False, None
         if not train:
             self.nn = None
             self.train_feats = np.zeros((0, 6))
             return
         train_labels = [box["label"] for _, box in train]
-        train_crops = [box_crop(image, box, crop_box, crop_size) for image, box in train]
-
-        if appearance == "pca" and len(train) < min_pca_samples:
-            warnings.warn(f"{len(train)} training boxes is too few for PCA (min_pca_samples={min_pca_samples}), "
-                          "using HOG features instead")
-            appearance = "hog"
-        self.appearance = appearance
-
-        if appearance == "hog":
-            train_appearance = hog_features(train_crops, crop_size, hog_cell) * weights["hog"]
-        elif appearance == "pca":
-            # PCA fitted on training crops, scaled so that the PCA features have unit total variance
-            train_pixels = np.array([crop.ravel() / 255.0 for crop in train_crops])
-            # seeded: with many crops sklearn picks the randomized SVD solver, unseeded results differ run to run
-            self.pca = PCA(n_components=min(pca_components, len(train)), whiten=True,
-                           random_state=0).fit(train_pixels)
-            self.pca_scale = weights["pca"] / np.sqrt(max(self.pca.explained_variance_.sum(), 1e-12))
-            train_appearance = self.pca.transform(train_pixels) * self.pca_scale
-        elif appearance == "none":
-            train_appearance = np.zeros((len(train), 0))
-        else:
-            raise ValueError(f"unknown appearance mode {appearance!r}, use 'hog', 'pca' or 'none'")
 
         # content feature: only if its weight is used and every training page has landmarks (the test pages then must
         # have them too). Densities (landmarks per box area) are scaled so that the LANDMARK_SCALE_PERCENTILE of the
@@ -808,8 +744,7 @@ class UnaryModel:
         else:
             train_landmarks = np.zeros((len(train), 0))
 
-        train_feats = np.hstack([self._geometry(train), train_appearance, train_landmarks])
-        self.n_appearance = train_appearance.shape[1]
+        train_feats = np.hstack([self._geometry(train), train_landmarks])
         self.train_feats = train_feats
 
         # k-NN vote: every neighbour votes for its label with its inverse distance, times the class weight of its
@@ -839,20 +774,16 @@ class UnaryModel:
 
     def feature_names(self):
         """Names of the k-NN feature columns (of the matrices of explain() and train_feats)"""
-        prefix = {"hog": "hog", "pca": "pca"}.get(self.appearance, "app")
-        names = ["x0", "y0", "x1", "y1", "w", "h"] + [f"{prefix}_{i}" for i in range(self.n_appearance)]
+        names = ["x0", "y0", "x1", "y1", "w", "h"]
         return names + (["landmarks"] if self.use_landmarks else [])
 
     def feature_scales(self):
         """
         Multiplier of every k-NN feature column: column = raw feature * scale, so raw = column / scale. Geometry: its
-        weight. HoG: weights["hog"]. PCA: weights["pca"] / sqrt(total explained variance) (the raw PCA features are
-        whitened). Landmarks: weights["landmarks"] (the raw feature is the content probability of ContentModel, 0..1).
+        weight. Landmarks: weights["landmarks"] (the raw feature is the content probability of ContentModel, 0..1).
         """
         w = self.weights
         scales = [w["x0"], w["y0"], w["x1"], w["y1"], w["w"], w["h"]]
-        if self.n_appearance:
-            scales += [w["hog"] if self.appearance == "hog" else float(self.pca_scale)] * self.n_appearance
         if self.use_landmarks:
             scales.append(w["landmarks"])
         return np.array(scales, dtype=np.float64)
@@ -860,7 +791,7 @@ class UnaryModel:
     def training_table(self):
         """The training side of the k-NN, for inspection: feature names and scales, labels and the training boxes"""
         return {"feature_names": self.feature_names(), "feature_scales": self.feature_scales(),
-                "labels": list(self.labels), "k": self.k, "appearance": self.appearance,
+                "labels": list(self.labels), "k": self.k,
                 "weights": dict(self.weights), "boxes": self.train_boxes, "features": self.train_feats,
                 "landmark_scale": getattr(self, "landmark_scale", None),
                 "content_model": self.content.summary() if self.content is not None else None}
@@ -889,19 +820,11 @@ class UnaryModel:
                     "votes": np.zeros((0, n_nb))}
         if self.nn is None:
             raise ValueError("no training boxes")
-        test_crops = [box_crop(image, box, self.crop_box, self.crop_size) for image, box in test]
-        if self.appearance == "hog":
-            test_appearance = hog_features(test_crops, self.crop_size, self.hog_cell) * self.weights["hog"]
-        elif self.appearance == "pca":
-            test_pixels = np.array([crop.ravel() / 255.0 for crop in test_crops])
-            test_appearance = self.pca.transform(test_pixels) * self.pca_scale
-        else:
-            test_appearance = np.zeros((len(test), 0))
         if self.use_landmarks:
             test_landmarks = self._content_feature(self.content.inputs(test_annotation))
         else:
             test_landmarks = np.zeros((len(test), 0))
-        test_feats = np.hstack([self._geometry(test), test_appearance, test_landmarks])
+        test_feats = np.hstack([self._geometry(test), test_landmarks])
 
         dist, neighbours = self.nn.kneighbors(test_feats)  # shape (n_test, n_neighbours), sorted by distance
 
