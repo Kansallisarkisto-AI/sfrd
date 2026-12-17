@@ -65,6 +65,9 @@ max_alignment_dim = 1600
 [transform_propagation]
 # hop penalty when determining shortest paths
 hop_penalty = 0.05
+# edge probability = inlier_ratio * (1 - exp(-inliers / inlier_tau)), inliers = pairwise RANSAC inlier count.
+# Penalizes edges with few inliers (e.g. two different pages sharing only a stamp). 0 = inlier ratio only.
+inlier_tau = 100.0
 
 [transform_limits]
 # maximum translation (relative to image size)

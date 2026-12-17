@@ -970,6 +970,7 @@ def align_pages(
         edges_numba,  # _numba
         hop_penalty=config["transform_propagation"]["hop_penalty"],
         prob_floor=1e-6,
+        inlier_tau=float(config["transform_propagation"].get("inlier_tau", 0.0)),
     )
 
     # numba variants not needed after this

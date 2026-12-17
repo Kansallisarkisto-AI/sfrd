@@ -29,6 +29,7 @@ def propagate_transforms_multi_source_dijkstra_numba(
     edges,
     hop_penalty: float = 0.0,
     prob_floor: float = 1e-6,
+    inlier_tau: float = 0.0,
 ):
     """
     Multi-source shortest paths from all roots at once.
@@ -49,6 +50,7 @@ def propagate_transforms_multi_source_dijkstra_numba(
             matching statistics.
         hop_penalty: Additional cost added per traversed edge.
         prob_floor: Minimum probability value used to avoid log(0).
+        inlier_tau: Scale of the inlier count term p_count. 0 disables it (p = p_ratio).
 
     Returns:
         tuple:
@@ -68,8 +70,12 @@ def propagate_transforms_multi_source_dijkstra_numba(
         if M_ji is None:
             continue
 
-        # probability from inlier ratio
-        p = max(prob_floor, min(float(inlier_ratio), 1.0))
+        # probability from inlier ratio, times a saturating inlier count term, so that an edge with few but
+        # consistent matches (e.g. only a shared header stamp) is not as cheap as a full-page match
+        p = min(float(inlier_ratio), 1.0)
+        if inlier_tau > 0.0:
+            p *= 1.0 - math.exp(-float(w) / inlier_tau)
+        p = max(prob_floor, p)
 
         cost = -math.log(p) + float(hop_penalty)
 
