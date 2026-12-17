@@ -96,7 +96,21 @@ def test_new_ink_fraction_and_misalignment():
     test = np.roll(form_page([(0.3, 0.7, 0.1, 0.04)])["image"], 2, axis=1)
     boxes = [as_box(PRINTED[0]), as_box((0.3, 0.7, 0.1, 0.04)), as_box((0.8, 0.8, 0.1, 0.1))]
     fraction = new_ink_fraction(test, boxes, blank)
-    assert fraction[0] < 0.05 and fraction[1] > 0.95 and fraction[2] == 0  # print, writing, no ink
+    # print, writing (the box is not shifted with the page: 38 of its 40 pixel columns are covered), no ink
+    assert fraction[0] < 0.05 and fraction[1] == pytest.approx(38 / 40) and fraction[2] == 0
+
+
+def test_new_ink_is_per_pixel_of_the_box():
+    # one new ink pixel in a 10 x 10 pixel box is 1 / 100, not 1; half the box written is 0.5
+    blank = np.full((H, W), 255, np.uint8)
+    image = blank_image()
+    image[50, 100] = 0
+    image[100:105, 200:210] = 0
+    boxes = [{"x": 100 / W, "y": 50 / H, "w": 10 / W, "h": 10 / H},
+             {"x": 200 / W, "y": 100 / H, "w": 10 / W, "h": 10 / H}]
+    np.testing.assert_allclose(new_ink_fraction(image, boxes, blank), [0.01, 0.5])
+    # the same ink under template ink is not new
+    np.testing.assert_allclose(new_ink_fraction(image, boxes, np.zeros((H, W), np.uint8)), [0, 0])
 
 
 # --- content model ------------------------------------------------------------------------------------------------
