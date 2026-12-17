@@ -13,8 +13,9 @@ import numpy as np
 
 from .optimization import fit_model
 from .postprocessing import drop_small_line_items
-from .potentials import (BACKGROUND_LABEL, allowed_pairs, field_skip_penalties, fit_pairwise, fit_unary,
-                         min_line_item_fields, pairwise_potential, unary_potential)
+from .potentials import (BACKGROUND_LABEL, allowed_pairs, field_presence_penalties, field_skip_penalties,
+                         fit_pairwise, fit_unary, min_line_item_fields, pairwise_potential, training_blank_form,
+                         unary_potential)
 from .preprocessing import glue_test_annotation, glue_training_page
 
 
@@ -27,15 +28,28 @@ class PreparedTraining:
     often the training line items have the field (see potentials.field_skip_penalties(), smoothed with
     skip_prior_weight), and self.skip_penalty is the resulting {label: penalty} dict; otherwise it is the number as is.
     A skip_penalty in the fit_kwargs of label_page_prepared() overrides self.skip_penalty.
+    presence_labels: labels of fields that are expected once per page (e.g. the standard field line item of the VRDU
+    standarditem mode). They are charged by their presence instead of by the chains (fit_model(presence_penalty=...)):
+    self.presence_penalty = field_presence_penalties() of the glued training pages, from skip_penalty (scaled by the
+    fraction of training pages with the field with per_field_skip, smoothed with skip_prior_weight). None: no presence
+    penalties (every line item field is charged by the chains).
+    presence_penalty: the base penalty of the presence fields (None: skip_penalty). It is weighed against the unary
+    evidence: a field is filled with units whose unary loss (log P(background) - log P(field), summed over the units,
+    minus the pairwise reward) is below its penalty, so a large one fills fields that are absent from the page.
+    The blank form of the training pages (for the content feature of the unary potential) is computed once and shared
+    by the token and the unit level unary models.
     """
 
     def __init__(self, train_pages, glue=True, glue_min_prob=0.3, skip_penalty=5.0, per_field_skip=False,
-                 skip_prior_weight=1.0, **unary_kwargs):
+                 skip_prior_weight=1.0, presence_labels=None, presence_penalty=None, **unary_kwargs):
         self.glue, self.glue_min_prob = glue, glue_min_prob
         self.skip_penalty = skip_penalty
+        self.presence_penalty = None
         self.empty = not train_pages
         if self.empty:
             return
+        if "blank" not in unary_kwargs:
+            unary_kwargs = {**unary_kwargs, "blank": training_blank_form(train_pages, unary_kwargs.get("weights"))}
         self.token_unary = fit_unary(train_pages, **unary_kwargs) if glue else None
         unit_pages = [glue_training_page(page) for page in train_pages] if glue else train_pages
         self.unit_unary = fit_unary(unit_pages, **unary_kwargs)
@@ -43,6 +57,10 @@ class PreparedTraining:
         self.min_fields = min_line_item_fields(unit_pages)
         if per_field_skip:
             self.skip_penalty = field_skip_penalties(unit_pages, skip_penalty, skip_prior_weight)
+        if presence_labels is not None:
+            self.presence_penalty = field_presence_penalties(
+                unit_pages, presence_labels, skip_penalty if presence_penalty is None else presence_penalty,
+                skip_prior_weight, per_field=per_field_skip)
 
 
 def label_page_prepared(test_annotation, prepared, drop_small=True, fit_kwargs=None, explain=False):
@@ -53,7 +71,8 @@ def label_page_prepared(test_annotation, prepared, drop_small=True, fit_kwargs=N
     when there is a pairwise potential, "fit": the edges chosen by fit_model() ([(p, q, label_a, label_b)], before
     small line items are dropped), the solver status and the objective value
     """
-    fit_kwargs = {"skip_penalty": prepared.skip_penalty, **(fit_kwargs or {})}
+    fit_kwargs = {"skip_penalty": prepared.skip_penalty, "presence_penalty": prepared.presence_penalty,
+                  **(fit_kwargs or {})}
     boxes = test_annotation["boxes"]
     if not boxes or prepared.empty:
         return {"units": [], "labels": [], "line_items": [], "U": np.zeros((0, 0)), "label_list": []}

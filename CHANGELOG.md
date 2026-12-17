@@ -7,6 +7,10 @@ The project previously used date-based versioning, but is using version numbers 
 ## Unreleased
 
 ### Added
+- `fit_model(..., presence_penalty={label: penalty})`: fields that are expected once per page are charged their penalty when no unit has them, whether or not a line item exists, and the chains charge them nothing (`optimization.chain_penalties()`). Previously a page with no standard field line item paid nothing, and a partial one paid for every missing field, so pages where one standard field was hard to find were cheaper with all of them as background. `potentials.field_presence_penalties()` scales the penalty by the fraction of training pages with the field; `PreparedTraining(presence_labels=..., presence_penalty=...)`.
+- VRDU benchmark, standarditem mode: the standard fields use presence penalties (`--chain_standard_skip` restores the chain costs, `--standard_presence_penalty` sets their base penalty, default `--skip_penalty`). The `--save_knn` training tables have `pairwise.presence_penalty` and `content_model`.
+- New ink: `potentials.blank_form()` (template ink = ink on at least 80 % of the aligned training pages, grown by 5 px) and `potentials.new_ink_fraction()` (fraction of a box's ink that the blank form does not explain).
+- `potentials.ContentModel`: logistic regression (class balanced) of background vs field on the training boxes of a template component, from the scaled landmark density, the new ink fraction and their interaction (landmark density alone with a single training page).
 - `sfrd.lineitems` exports `fit_model`, `background_offset_distributions`, `box_crop`, `hog_features`, `class_balance_weights` and the `fit_model` helpers (`skipped_fields`, `fields_before`, `fields_after`, `top_k_edges_per_box`, `prune_dominated_edges`).
 - `fit_model(..., return_edges=True)` also returns the chosen chain edges and the solver status.
 - `sfrd.annotations_vrdu.line_item_fields_from_meta()` and `record_to_pages(..., keep_pages_without_line_items=True)`.
@@ -17,6 +21,7 @@ The project previously used date-based versioning, but is using version numbers 
 - `sfrd.lineitems.tests`: `--no_glue`, `--glue_min_prob` and `--keep_small` options.
 
 ### Changed
+- The `landmarks` k-NN feature of the unary potential is now the content probability P(not background) of `ContentModel` instead of the scaled landmark density, with default weight 2.0 (was 0.1). The weight key, `--landmark_weight` and the feature column name are unchanged. `UnaryModel(blank=...)` takes a precomputed blank form; `PreparedTraining` computes it once for the token and unit models.
 - The k-NN geometry features of the unary potential are the box corners `x0, y0, x1, y1` plus width and height `w, h` (previously `x, y, w, h`). `DEFAULT_KNN_WEIGHTS` and the `weights` argument of `unary_potential()` / `fit_unary()` use these keys; unknown keys (including the old `x`, `y`) raise a `ValueError`.
 - `sfrd.lineitems.optimization.fit_model` solves the labeling with HiGHS (`highspy`) instead of CP-SAT: the same optimum, solved several times faster.
 - `sfrd.lineitems.tests` scores line items by exact string matching of every field against the annotated VRDU texts (previously the sets of OCR units were compared, which does not check the extracted text and does not work for glued units).

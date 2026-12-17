@@ -124,9 +124,13 @@ def test_unary_uses_landmark_feature():
     best = [labels[a] for a in U.argmax(axis=1)]
     assert best == [BACKGROUND_LABEL, "field"]  # 5 landmarks (density 5000, clipped to 1) vs none
 
-    # the feature is a column of the k-NN features in 0..weight
-    feats = model._landmark_feature(np.array([0, 2000, 4000, 1e6]))
-    np.testing.assert_allclose(feats.ravel(), [0, 0.5, 1, 1])
+    # the feature is a column of the k-NN features in 0..weight: P(not background) of the content model, which
+    # falls with the landmark density (blank pages: no new ink anywhere)
+    assert model.content.feature_names == ["density", "new_ink", "density_x_new_ink"]
+    p = model.content.probability(np.array([[0, 0, 0], [0.5, 0, 0], [1, 0, 0]], dtype=float))
+    assert p[0] > 0.5 > p[2] and p[0] > p[1] > p[2]
+    feats = model._content_feature(np.array([[0, 0, 0], [1, 0, 0]], dtype=float)).ravel()
+    np.testing.assert_allclose(feats, p[[0, 2]] * model.weights["landmarks"])
 
 
 def test_unary_landmark_scale_fallback():

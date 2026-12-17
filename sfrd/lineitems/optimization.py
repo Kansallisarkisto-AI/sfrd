@@ -64,6 +64,16 @@ def skip_penalty_per_field(skip_penalty, pairs):
     return penalties
 
 
+def chain_penalties(penalties, presence_penalty=None):
+    """
+    Skip penalties charged by the chains of fit_model(): {label: penalty} from skip_penalty_per_field(), with 0 for the
+    labels of presence_penalty. Those fields are charged by their presence instead (once per page, whether or not a
+    chain exists, see fit_model()), so a chain must not charge them a second time.
+    """
+    presence_penalty = presence_penalty or {}
+    return {label: (0.0 if label in presence_penalty else value) for label, value in penalties.items()}
+
+
 def top_k_edges_per_box(p, q, a, b, value, n, pair_top_k):
     """
     Edges (p, q, a, b, value) in order of decreasing value (stable, ties keep their input order), keeping an edge
@@ -87,7 +97,7 @@ def top_k_edges_per_box(p, q, a, b, value, n, pair_top_k):
                     b[keep].astype(int).tolist(), value[keep].tolist()))
 
 
-def prune_dominated_edges(edges, U, line_labels, before, after, unary_weight, skip_penalty, margin):
+def prune_dominated_edges(edges, U, line_labels, before, after, unary_weight, skip_penalty, margin, presence=None):
     """
     Drop edges that are in no optimal solution of fit_model(), so the optimum is unchanged.
 
@@ -100,6 +110,9 @@ def prune_dominated_edges(edges, U, line_labels, before, after, unary_weight, sk
     Without labels outside line items a box cannot leave its label, and nothing is pruned.
     before, after: {label: number of fields} with a skip_penalty per field, or {label: cost} (e.g. sums of per field
     penalties, see fields_before(weights=...)) with skip_penalty=1.0, as fit_model() calls it.
+    presence: optional (n_labels,) presence rewards (fit_model(presence_penalty=...)). A box that leaves its label can
+    take the last box of a field with it and lose the field's presence reward, so the reward of both labels is added
+    to the bound (conservative: the optimum is still unchanged).
     """
     other = [c for c in range(U.shape[1]) if c not in line_labels]
     if not other or not edges:
@@ -109,11 +122,13 @@ def prune_dominated_edges(edges, U, line_labels, before, after, unary_weight, sk
     p, q, a, b, value = (np.array(column) for column in zip(*edges))
     end_cost = skip_penalty * np.array([after.get(x, 0) + before.get(y, 0) for x, y in zip(a.tolist(), b.tolist())])
     bound = value + end_cost + gain[p, a] + gain[q, b]
+    if presence is not None:
+        bound = bound + presence[a] + presence[b]
     return [edge for edge, ok in zip(edges, (bound >= -margin).tolist()) if ok]
 
 
 def fit_model(unary_potentials, pairwise_potentials, unary_weight=1.0, pairwise_weight=0.1, pair_top_k=250,
-              skip_penalty=1.0, prune_margin=1.0, time_limit=None, return_edges=False):
+              skip_penalty=1.0, prune_margin=1.0, time_limit=None, return_edges=False, presence_penalty=None):
     """
     Label every box with exactly one label (a field label or BACKGROUND_LABEL), maximizing the weighted unary
     potentials of the chosen labels plus the weighted pairwise potentials of the chosen edges, minus the cost of
@@ -141,6 +156,13 @@ def fit_model(unary_potentials, pairwise_potentials, unary_weight=1.0, pairwise_
     So a line item pays the sum of the skip penalties of the line item fields it does not have. Since every box has at
     most one incoming and one outgoing edge, "starts a chain" is linear: box p has label a and no edge comes into
     (p, a). All costs are constants per label or label pair, fixed before solving.
+    A line item that is not there at all pays nothing. That suits real line items (their number is not known), but
+    not fields that are expected once on the page, such as the standard field line item of the VRDU standarditem
+    mode: with chain costs, a page where one standard field is hard to find gets cheaper with all of them as
+    background. presence_penalty = {label: penalty} charges those fields by their presence instead: a field of
+    presence_penalty that no box has costs its penalty, whether or not a chain exists, and chains charge it nothing
+    (its skip penalty is 0 inside chains and at their ends, see chain_penalties()). Each field then pays for its own
+    absence, independently of the other fields. Labels of presence_penalty that are not in labels are ignored.
 
     skip_penalty: the penalty of every missing field (a number), or {line item label: penalty} for a penalty per field,
     e.g. field_skip_penalties() of the training pages, so that fields that are often missing in the training line
@@ -157,7 +179,10 @@ def fit_model(unary_potentials, pairwise_potentials, unary_weight=1.0, pairwise_
     time_limit: optional solver time limit in seconds (None = solve to optimality). With a limit the best labeling
     found so far is returned, which may not be optimal.
     return_edges: also return the chosen edges and the solver status (e.g. for visualizing the chains)
-    Returns: (label of every box, line items as lists of box indices, total value), and with return_edges also
+    presence_penalty: optional {label: penalty of no box having the label}, see above. Its labels may also be in
+    skip_penalty (their value there is not used).
+    Returns: (label of every box, line items as lists of box indices, total value, which includes minus the presence
+    penalties of the missing presence fields), and with return_edges also
     the chosen edges as a list of (p, q, label_a, label_b) in chain direction (box p comes before box q) and the
     solver status name ("OPTIMAL" or "FEASIBLE")
     """
@@ -166,6 +191,13 @@ def fit_model(unary_potentials, pairwise_potentials, unary_weight=1.0, pairwise_
     index = {label: a for a, label in enumerate(labels)}
     line_labels = {index[label] for pair in pairwise_potentials for label in pair}
     penalties = skip_penalty_per_field(skip_penalty, pairwise_potentials)  # {label: penalty of missing it}
+    presence_penalty = {label: float(value) for label, value in (presence_penalty or {}).items() if label in index}
+    if any(value < 0 for value in presence_penalty.values()):
+        raise ValueError("presence penalties must be >= 0")
+    penalties = chain_penalties(penalties, presence_penalty)  # presence fields are not charged by the chains
+    presence = np.zeros(len(labels))
+    for label, value in presence_penalty.items():
+        presence[index[label]] = value
 
     # filter the edges: (p, q, a, b, value) means box p has label a and box q has label b, value is the weighted
     # pairwise potential minus the skip cost. For each label pair keep the pair_top_k best edges of every row and of
@@ -193,7 +225,8 @@ def fit_model(unary_potentials, pairwise_potentials, unary_weight=1.0, pairwise_
     # skip costs of starting (before) and ending (after) a chain at each line item label
     before = {a: fields_before(pairwise_potentials, labels[a], penalties) for a in line_labels}
     after = {a: fields_after(pairwise_potentials, labels[a], penalties) for a in line_labels}
-    edges = prune_dominated_edges(edges, U, line_labels, before, after, unary_weight, 1.0, prune_margin)
+    edges = prune_dominated_edges(edges, U, line_labels, before, after, unary_weight, 1.0, prune_margin,
+                                  presence=presence if presence_penalty else None)
 
     h = highspy.Highs()
     h.setOptionValue("output_flag", False)
@@ -237,6 +270,16 @@ def fit_model(unary_potentials, pairwise_potentials, unary_weight=1.0, pairwise_
             if in_edges[p, a]:
                 h.addConstr(h.qsum(edge_vars[in_edges[p, a]]) <= box_labels[p, a])
             h.addConstr(box_labels[p, a] <= h.qsum(edge_vars[out + in_edges[p, a]]))
+
+    # presence fields: present[f] can only be 1 if some box has the label, and it earns the field's penalty. With the
+    # objective offset of minus all the penalties, a missing field costs its penalty and a present one nothing
+    if presence_penalty:
+        present_labels = list(presence_penalty)
+        present = h.addBinaries(len(present_labels), obj=[presence_penalty[label] for label in present_labels])
+        for k, label in enumerate(present_labels):
+            a = index[label]
+            h.addConstr(present[k] <= h.qsum(box_labels[:, a]))
+        h.changeObjectiveOffset(-sum(presence_penalty.values()))
 
     h.maximize()
     status = h.getModelStatus()

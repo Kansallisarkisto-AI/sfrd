@@ -44,6 +44,10 @@
 #                   first copy of an unrepeated field (benchmark_utils.remove_redundant_unrepeated_entities).
 #                   Small line item dropping (--keep_small) only applies to the real line items, with their own
 #                   minimum number of fields.
+#                   A missing standard field is charged its presence penalty on every page (the skip penalty scaled
+#                   by the fraction of pooled training pages that have it), whether or not a standard field line item
+#                   is found, and the chain of the standard field line item charges nothing for it
+#                   (fit_model(presence_penalty=...)); --chain_standard_skip restores the chain costs.
 #   5. The predictions are written in the format of the VRDU evaluation toolkit
 #      (vrdu.evaluate --extraction_path): <output_dir>/<mode>/<split name>-<eval set>_predictions.json with
 #      {"meta": {...}, "results": {filename: [[entity_name, [text, [page, x1, y1, x2, y2], [[start, end], ...]]], ...]}}
@@ -87,8 +91,12 @@
 # "params": [{"same" | "null": {"mu", "sigma", "nu": [dx, dy]}}] (Student-t parameters of each pair, so that
 # P[p, q] = sum over both axes of t.logpdf(d; same) - t.logpdf(d; null), d = top left corner of q - that of p, in the
 # root frame), "skip_costs" (skip cost of an edge of each pair), "before", "after" ({label: cost of starting / ending a
-# line item with it}), "unary_weight", "pairwise_weight", "skip_penalty"}, the objective of fit_model() being
-# unary_weight * U + sum over chosen edges of (pairwise_weight * P - skip cost) - start and end costs.
+# line item with it}), "unary_weight", "pairwise_weight", "skip_penalty" (as charged by the chains),
+# "presence_penalty" ({label: cost of no unit having the label}, the standard fields in the standarditem mode)}, the
+# objective of fit_model() being unary_weight * U + sum over chosen edges of (pairwise_weight * P - skip cost) - start
+# and end costs - presence penalties of the missing presence fields.
+# The training table's "content_model" has the logistic regression of the unary content feature (the "landmarks"
+# column, P(not background) times its weight): {"inputs", "coef", "intercept", "constant"}.
 # The token level k-NN that decides the gluing of sub-tokens is not saved.
 
 import argparse
@@ -109,8 +117,8 @@ import numpy as np
 
 from .annotations_vrdu import line_item_fields_from_meta, ocr_boxes, record_to_pages
 from .lineitems.inference import PreparedTraining, label_page_prepared
-from .lineitems.optimization import (fields_after, fields_before, fit_model, skip_penalty_per_field,
-                                     skipped_fields)
+from .lineitems.optimization import (chain_penalties, fields_after, fields_before, fit_model,
+                                     skip_penalty_per_field, skipped_fields)
 from .lineitems.postprocessing import drop_small_line_items
 from .lineitems.potentials import BACKGROUND_LABEL, DEFAULT_KNN_WEIGHTS, min_line_item_fields
 
@@ -546,9 +554,14 @@ class RootModel:
                                                              glue=options["glue"], **prepared_kwargs)
             if "standarditem" in modes:
                 self.alias_field = {}  # standard field label or alias -> field
+                pages = [with_standard_item(page, standard_fields, self.alias_field) for page in pooled]
+                # the standard fields (and their aliases) are expected once per page: each one is charged for being
+                # missing whether or not a standard field line item is found (fit_model(presence_penalty=...)),
+                # instead of by the chain of the standard field line item, which costs nothing when it is not there
+                presence = set(self.alias_field) if options.get("standard_presence", True) else None
                 self.prepared["standarditem"] = PreparedTraining(
-                    [with_standard_item(page, standard_fields, self.alias_field) for page in pooled],
-                    glue=options["glue"], **prepared_kwargs)
+                    pages, glue=options["glue"], presence_labels=presence,
+                    presence_penalty=options.get("standard_presence_penalty"), **prepared_kwargs)
 
 
 class Annotator:
@@ -870,7 +883,9 @@ def knn_training_record(prepared):
                     if p.default is not inspect.Parameter.empty}
         pairs = sorted(prepared.pairwise.pairs)
         pair_set = set(pairs)
-        penalties = skip_penalty_per_field(prepared.skip_penalty, pair_set)
+        presence = prepared.presence_penalty or {}
+        # the chains charge the presence fields nothing (as fit_model() does)
+        penalties = chain_penalties(skip_penalty_per_field(prepared.skip_penalty, pair_set), presence)
         line_labels = sorted({label for pair in pairs for label in pair})
         pairwise = {"pairs": [list(pair) for pair in pairs],
                     "params": [prepared.pairwise.params[pair] for pair in pairs],
@@ -879,7 +894,8 @@ def knn_training_record(prepared):
                     "after": {label: float(fields_after(pair_set, label, penalties)) for label in line_labels},
                     "unary_weight": float(defaults["unary_weight"]),
                     "pairwise_weight": float(defaults["pairwise_weight"]),
-                    "skip_penalty": penalties}
+                    "skip_penalty": penalties,
+                    "presence_penalty": {label: float(value) for label, value in presence.items()}}
     return {**table, "feature_scales": np.asarray(table["feature_scales"], np.float64),
             "features": np.asarray(table["features"], np.float32), "pairwise": pairwise}
 
@@ -1066,7 +1082,9 @@ def run_split(split_file, dataset_dir, meta, records, args):
                        "max_pooled": args.max_pooled, "skip_penalty": args.skip_penalty,
                        "per_field_skip": not args.uniform_skip_penalty,
                        "skip_prior_weight": args.skip_prior_weight,
-                       "landmark_weight": args.landmark_weight, "save_knn": args.save_knn})
+                       "landmark_weight": args.landmark_weight, "save_knn": args.save_knn,
+                       "standard_presence": not args.chain_standard_skip,
+                       "standard_presence_penalty": args.standard_presence_penalty})
     # pages of one closest template go to a worker together, so that its RootModel is built once per worker
     chunks = prediction_chunks(test_alignment, args.processes)
     predictions = {}
@@ -1121,7 +1139,10 @@ def run_split(split_file, dataset_dir, meta, records, args):
                             "appearance": args.appearance, "standard_fields": mode, "eval_set": args.eval_set,
                             "max_pooled": args.max_pooled, "skip_penalty": args.skip_penalty,
                             "per_field_skip": not args.uniform_skip_penalty,
-                            "skip_prior_weight": args.skip_prior_weight, "standard_copy": args.standard_copy},
+                            "skip_prior_weight": args.skip_prior_weight, "standard_copy": args.standard_copy,
+                            "standard_presence": not args.chain_standard_skip,
+                            "standard_presence_penalty": args.standard_presence_penalty,
+                            "landmark_weight": args.landmark_weight},
                    "results": results}
         with open(out_dir / f"{split_name}-{args.eval_set}_predictions.json", "w", encoding="utf-8") as f:
             json.dump(payload, f)
@@ -1220,8 +1241,21 @@ def main():
                         help="pseudo-line items with the field that smooth the per field skip penalty towards the "
                              "full --skip_penalty (0 = raw training fractions)")
     parser.add_argument("--landmark_weight", type=float, default=DEFAULT_KNN_WEIGHTS["landmarks"],
-                        help="k-NN weight of the unary feature: number of stable visual features (alignment landmarks "
-                             "of the root) inside the unit per unit area, scaled to 0..1 (0 = off).")
+                        help="k-NN weight of the unary content feature: P(not background) of a logistic regression "
+                             "per closest template on the landmark density (stable visual features of the root per "
+                             "unit area) and the new ink fraction against the blank form of the pooled training pages "
+                             "(and their interaction; the density alone with a single pooled page), 0..1 (0 = off)")
+    parser.add_argument("--chain_standard_skip", action="store_true",
+                        help="standarditem mode: charge missing standard fields through the chain of the standard "
+                             "field line item, as for real line items (the previous behaviour: no cost when no "
+                             "standard field line item is found), instead of charging each missing standard field "
+                             "its presence penalty on every page (the per field skip penalty scaled by the fraction "
+                             "of pooled training pages that have the field)")
+    parser.add_argument("--standard_presence_penalty", type=float, default=None,
+                        help="standarditem mode: base penalty of a missing standard field (scaled per field like "
+                             "--skip_penalty unless --uniform_skip_penalty), default --skip_penalty. A field is "
+                             "filled with units whose summed unary loss against background is below its penalty, so a "
+                             "large one fills fields that the page does not have (e.g. N/A answers)")
     parser.add_argument("--save_knn", action="store_true",
                         help="also write <mode>/<split>-<eval set>_knn.pkl.gz: the unary k-NN feature vectors (with "
                              "feature names), neighbours, distances, votes and label probabilities of the units of "

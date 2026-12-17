@@ -25,6 +25,7 @@ import numpy as np
 from conjugate.distributions import NormalInverseGamma, StudentT
 from conjugate.models import normal, normal_predictive
 from sklearn.decomposition import PCA
+from sklearn.linear_model import LogisticRegression
 from sklearn.neighbors import NearestNeighbors
 
 from scipy.stats import gaussian_kde
@@ -41,11 +42,16 @@ BACKGROUND_LABEL = "background"
 # different pages). Position differences are ~0.01-0.1, so appearance weights are small.
 # Defaults were chosen on raw VRDU ad-buy form pages (tokens, default crop window, label_balance 0.5;
 # the PCA weight was chosen without label balance)
-# landmarks: number of stable visual features (alignment landmarks, see landmark_counts()) inside the box divided by
-# the box area (see landmark_density()), scaled to 0..1. Many landmarks inside a box mean that it is printed template
-# content, i.e. likely background. Its weight is not tuned yet. The feature is only used when every training
-# annotation has "landmarks".
-DEFAULT_KNN_WEIGHTS = {"x0": 1.0, "y0": 1.0, "x1": 1.0, "y1": 1.0, "w": 0.25, "h": 0.25, "hog": 0.4, "pca": 0.1, "landmarks": 0.1}
+# landmarks: the content probability of the box, P(not background) of a logistic regression fitted on the training boxes
+# of the template component (see ContentModel): from the landmark density (stable visual features, i.e. alignment
+# landmarks, inside the box per box area, see landmark_density(); many landmarks mean printed template content) and the
+# new ink fraction (dark pixels of the box that the blank form of the component does not explain, see
+# new_ink_fraction(); handwritten or typed content) and their interaction, or the landmark density alone when the
+# component has a single training page. In 0..1, with a large weight, so that printed template text and written
+# content are far apart in the k-NN whatever their positions. The feature is only used when every training annotation
+# has "landmarks". The key keeps its old name so that --landmark_weight and saved feature tables still work.
+DEFAULT_KNN_WEIGHTS = {"x0": 1.0, "y0": 1.0, "x1": 1.0, "y1": 1.0, "w": 0.25, "h": 0.25, "hog": 0.4, "pca": 0.1,
+                       "landmarks": 2.0}
 
 # percentile of the training boxes' landmark densities that is mapped to 1 by the landmark feature (larger ones clip)
 LANDMARK_SCALE_PERCENTILE = 95
@@ -53,6 +59,15 @@ LANDMARK_SCALE_PERCENTILE = 95
 # smallest box area (relative to page area, 0.1% x 0.1% of the page) used by landmark_density(), so that zero size
 # boxes have a finite density
 MIN_LANDMARK_AREA = 1e-6
+
+# new ink (see blank_form(), new_ink_fraction()): gray levels below INK_THRESHOLD are ink. A pixel of the blank form is
+# template ink if it is ink on at least BLANK_DARK_FRACTION of the pages (at least 2 pages are needed), and the
+# template ink is grown by BLANK_GROW pixels (square kernel) to tolerate residual misalignment. At most
+# BLANK_MAX_PAGES pages (the first ones, i.e. the closest templates) are used.
+INK_THRESHOLD = 128
+BLANK_DARK_FRACTION = 0.8
+BLANK_GROW = 5
+BLANK_MAX_PAGES = 64
 
 # max number of (box, candidate point) pairs held in memory at once by count_points_in_boxes()
 _MAX_CANDIDATES = 1 << 22
@@ -125,6 +140,29 @@ def field_skip_penalties(pooled_training_annotations, skip_penalty=5.0, prior_we
     return {label: skip_penalty * (n_with + prior_weight) / (n_kind + prior_weight) if n_kind + prior_weight > 0
             else skip_penalty
             for label, (n_with, n_kind) in field_frequencies(pooled_training_annotations).items()}
+
+
+def field_presence_penalties(pooled_training_annotations, labels, skip_penalty=5.0, prior_weight=1.0, per_field=True):
+    """
+    Presence penalties for fit_model(presence_penalty=...): the cost of a field in labels being absent from a test page,
+    for fields that are expected once per page (e.g. the standard field line item of the VRDU standarditem mode).
+    With per_field, skip_penalty times the smoothed fraction of the training PAGES that have the field,
+        penalty = skip_penalty * (n_pages_with + prior_weight) / (n_pages + prior_weight)
+    so that a field that only some pages of the template have (an optional field, or a field of another page of the
+    document when the component mixes pages) is cheap to leave out. Without per_field, skip_penalty for every field.
+    Only labels that some training page has get a penalty (the others cannot be predicted anyway).
+    """
+    if prior_weight < 0:
+        raise ValueError(f"prior_weight must be >= 0, got {prior_weight}")
+    labels = set(labels)
+    pages_with = {}
+    for ann in pooled_training_annotations:
+        for label in {box["label"] for box in ann["boxes"]} & labels:
+            pages_with[label] = pages_with.get(label, 0) + 1
+    n_pages = len(pooled_training_annotations)
+    if not per_field:
+        return {label: float(skip_penalty) for label in pages_with}
+    return {label: skip_penalty * (n + prior_weight) / (n_pages + prior_weight) for label, n in pages_with.items()}
 
 
 def label_list(pooled_training_annotations):
@@ -495,19 +533,144 @@ def landmark_density(annotation, min_area=MIN_LANDMARK_AREA):
     return counts / np.maximum(areas, min_area)
 
 
+def _gray(image, shape=None):
+    """uint8 grayscale of a BGR or gray image, resized to shape = (h, w) if given and different"""
+    gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY) if image.ndim == 3 else image
+    if shape is not None and gray.shape[:2] != tuple(shape[:2]):
+        gray = cv2.resize(gray, (shape[1], shape[0]), interpolation=cv2.INTER_AREA)
+    return gray
+
+
+def blank_form(images, dark_fraction=BLANK_DARK_FRACTION, grow=BLANK_GROW, max_pages=BLANK_MAX_PAGES):
+    """
+    The blank form of aligned pages of one template (images in one frame, e.g. the pooled training pages warped into
+    the frame of their root): printed template ink is dark on (nearly) every page, written content only on its own
+    page. A pixel is template ink if it is ink on at least dark_fraction of the pages: the blank form takes the
+    m-th darkest value of the pixel over the pages, m = ceil(dark_fraction * n) (the lightest one for 2..4 pages at
+    the default 0.8). The dark areas are then grown by grow pixels (erosion of the gray image) so that slightly
+    misaligned print is still explained. Images are resized to the size of the first one.
+    Returns a uint8 gray image, or None with fewer than 2 images (no way to tell print from writing).
+    """
+    images = [image for image in images if image is not None][:max_pages]
+    if len(images) < 2:
+        return None
+    shape = images[0].shape[:2]
+    gray = np.stack([_gray(image, shape) for image in images])
+    m = min(len(gray), max(1, int(np.ceil(dark_fraction * len(gray) - 1e-9))))
+    blank = np.partition(gray, m - 1, axis=0)[m - 1]  # m-th smallest (darkest) value of every pixel
+    if grow > 1:
+        blank = cv2.erode(blank, np.ones((grow, grow), np.uint8))
+    return blank
+
+
+def new_ink_fraction(image, boxes, blank, threshold=INK_THRESHOLD):
+    """
+    Fraction of the ink (gray < threshold) inside each box that the blank form does not explain (the blank form is
+    not ink there): about 0 for printed template text, about 1 for written content. Boxes are dicts with relative
+    x, y, w, h in the frame of the blank form; the image is resized to the blank form if needed. A box without ink
+    gets 0. Returns (n_boxes,) float64.
+    """
+    out = np.zeros(len(boxes))
+    if not len(boxes):
+        return out
+    H, W = blank.shape[:2]
+    ink = _gray(image, (H, W)) < threshold
+    new = ink & (blank >= threshold)
+    I_ink = cv2.integral(ink.astype(np.uint8)).astype(np.int64)
+    I_new = cv2.integral(new.astype(np.uint8)).astype(np.int64)
+    b = np.array([[box["x"], box["y"], box["x"] + box["w"], box["y"] + box["h"]] for box in boxes], dtype=np.float64)
+    x0 = np.clip(np.floor(b[:, 0] * W), 0, W - 1).astype(np.int64)
+    y0 = np.clip(np.floor(b[:, 1] * H), 0, H - 1).astype(np.int64)
+    x1 = np.clip(np.maximum(np.ceil(b[:, 2] * W), x0 + 1), 1, W).astype(np.int64)
+    y1 = np.clip(np.maximum(np.ceil(b[:, 3] * H), y0 + 1), 1, H).astype(np.int64)
+
+    def box_sum(I):
+        return I[y1, x1] - I[y0, x1] - I[y1, x0] + I[y0, x0]
+
+    n_ink = box_sum(I_ink)
+    return np.where(n_ink > 0, box_sum(I_new) / np.maximum(n_ink, 1), 0.0)
+
+
+def uses_content_feature(pooled_training_annotations, weights=None):
+    """Whether fit_unary() with these weights uses the content feature (see UnaryModel): every page has landmarks"""
+    weights = {**DEFAULT_KNN_WEIGHTS, **(weights or {})}
+    return (weights.get("landmarks", 0) > 0 and len(pooled_training_annotations) > 0 and
+            all(ann.get("landmarks") is not None for ann in pooled_training_annotations))
+
+
+def training_blank_form(pooled_training_annotations, weights=None):
+    """blank_form() of the training page images if the content feature is used with them (else None)"""
+    if not uses_content_feature(pooled_training_annotations, weights):
+        return None
+    return blank_form([ann.get("image") for ann in pooled_training_annotations])
+
+
+class ContentModel:
+    """
+    P(not background) of OCR boxes in the frame of one template component, a logistic regression fitted on the
+    training boxes (background vs any field). Inputs, see inputs():
+      d = landmark density / landmark_scale clipped to 0..1 (printed template content has many landmarks)
+      i = new ink fraction against the blank form of the training pages (written content is new ink)
+    and features [d, i, d * i]; with a single training page there is no blank form, and the feature is [d] alone.
+    class_weight="balanced", so that the few field boxes are not swamped by the background boxes. If the training
+    boxes have a single class, the probability is a constant (1 if they are all fields, else 0).
+    """
+
+    def __init__(self, pooled_training_annotations, landmark_scale, blank=None, C=1.0):
+        self.landmark_scale = landmark_scale
+        self.blank = blank
+        self.feature_names = ["density", "new_ink", "density_x_new_ink"] if blank is not None else ["density"]
+        X = np.vstack([self.inputs(ann) for ann in pooled_training_annotations])
+        y = np.array([box["label"] != BACKGROUND_LABEL for ann in pooled_training_annotations for box in ann["boxes"]])
+        self.model, self.constant = None, None
+        if len(y) == 0 or y.all() or not y.any():
+            self.constant = float(len(y) > 0 and y.all())
+        else:
+            self.model = LogisticRegression(C=C, class_weight="balanced", max_iter=1000).fit(X, y)
+        self.train_inputs = X
+
+    def inputs(self, annotation):
+        """(n_boxes, n_inputs) logistic regression inputs of the boxes of an annotation (needs "landmarks")"""
+        density = landmark_density(annotation)
+        if density is None:
+            raise ValueError("the unary model uses landmark counts (the training pages have \"landmarks\"), "
+                             "but the test annotation has no \"landmarks\"")
+        d = np.minimum(density / self.landmark_scale, 1.0)
+        if self.blank is None:
+            return d[:, None]
+        i = new_ink_fraction(annotation["image"], annotation["boxes"], self.blank)
+        return np.stack([d, i, d * i], axis=1)
+
+    def probability(self, X):
+        """P(not background) of rows of inputs()"""
+        if self.model is None:
+            return np.full(len(X), self.constant)
+        return self.model.predict_proba(X)[:, 1]
+
+    def summary(self):
+        """Inputs, coefficients and intercept (None for a constant model), for inspection"""
+        if self.model is None:
+            return {"inputs": self.feature_names, "coef": None, "intercept": None, "constant": self.constant}
+        return {"inputs": self.feature_names, "coef": self.model.coef_[0].tolist(),
+                "intercept": float(self.model.intercept_[0]), "constant": None}
+
+
 def unary_potential(test_annotation, pooled_training_annotations, k=3, weights=None, appearance="pca",
                     crop_box=(0.3, 0.06), crop_size=(64, 16), hog_cell=8, pca_components=16, min_pca_samples=32,
-                    smoothing=0.01, label_balance=0.0):
+                    smoothing=0.01, label_balance=0.0, blank=None):
     """
     Calculate unary potential for different possible labels of bounding boxes in test_annotation based on k-NN to the training annotation
 
     k-NN features: top left corner (x0, y0), bottom right corner (x1, y1), width and height (w, h) and appearance of a fixed size image crop around
     the box (see box_crop()), each multiplied by its weight (weights overrides DEFAULT_KNN_WEIGHTS key by key).
     If every training annotation has "landmarks" (stable visual features of the root template, see
-    landmark_counts()) and weights["landmarks"] > 0, the number of landmarks inside the box divided by the box area
-    (landmark_density()) is one more feature, divided by the LANDMARK_SCALE_PERCENTILE of the training boxes'
-    densities and clipped to 0..1. The test annotation
-    then needs "landmarks" too. Set weights={"landmarks": 0} to turn it off.
+    landmark_counts()) and weights["landmarks"] > 0, the content probability of the box is one more feature (see
+    ContentModel): P(not background) of a logistic regression fitted on the training boxes, from the landmark density
+    (landmark_density() divided by the LANDMARK_SCALE_PERCENTILE of the training boxes' densities, clipped to 0..1)
+    and, with at least two training pages, the new ink fraction against their blank form (new_ink_fraction()) and the
+    interaction of the two. The test annotation then needs "landmarks" too, and its image in the frame of the training
+    pages. Set weights={"landmarks": 0} to turn it off.
+    blank: the blank form of the training pages (training_blank_form()), if already computed; None computes it.
     appearance: "hog" (no fitting, works with any number of training boxes),
                 "pca" (default, PCA fitted on training crops, falls back to HoG with a warning if there are fewer than
                 min_pca_samples training boxes) or "none"
@@ -521,7 +684,7 @@ def unary_potential(test_annotation, pooled_training_annotations, k=3, weights=N
     return fit_unary(pooled_training_annotations, k=k, weights=weights, appearance=appearance, crop_box=crop_box,
                      crop_size=crop_size, hog_cell=hog_cell, pca_components=pca_components,
                      min_pca_samples=min_pca_samples, smoothing=smoothing,
-                     label_balance=label_balance)(test_annotation)
+                     label_balance=label_balance, blank=blank)(test_annotation)
 
 
 def fit_unary(pooled_training_annotations, **kwargs):
@@ -538,7 +701,7 @@ class UnaryModel:
 
     def __init__(self, pooled_training_annotations, k=3, weights=None, appearance="pca", crop_box=(0.3, 0.06),
                  crop_size=(64, 16), hog_cell=8, pca_components=16, min_pca_samples=32, smoothing=0.01,
-                 label_balance=0.0):
+                 label_balance=0.0, blank=None):
         if label_balance < 0:
             raise ValueError(f"label_balance must be >= 0, got {label_balance}")
         unknown = set(weights or {}) - set(DEFAULT_KNN_WEIGHTS)
@@ -558,7 +721,7 @@ class UnaryModel:
         self.train_boxes = [{"key": ann.get("key"), "label": box["label"], "text": box.get("text", ""),
                              "x": float(box["x"]), "y": float(box["y"]), "w": float(box["w"]), "h": float(box["h"])}
                             for ann in pooled_training_annotations for box in ann["boxes"]]
-        self.appearance, self.use_landmarks, self.n_appearance = appearance, False, 0
+        self.appearance, self.use_landmarks, self.n_appearance, self.content = appearance, False, 0, None
         if not train:
             self.nn = None
             self.train_feats = np.zeros((0, 6))
@@ -587,19 +750,23 @@ class UnaryModel:
         else:
             raise ValueError(f"unknown appearance mode {appearance!r}, use 'hog', 'pca' or 'none'")
 
-        # landmark density feature: only if its weight is used and every training page has landmarks (the test pages
-        # then must have them too). Densities (landmarks per box area) are scaled so that the
-        # LANDMARK_SCALE_PERCENTILE of the training boxes' densities is 1, then clipped to 0..1. If that percentile
-        # is 0 (most training boxes have no landmark), the largest training density is 1 instead
-        self.use_landmarks = (weights.get("landmarks", 0) > 0 and
-                              all(ann.get("landmarks") is not None for ann in pooled_training_annotations))
+        # content feature: only if its weight is used and every training page has landmarks (the test pages then must
+        # have them too). Densities (landmarks per box area) are scaled so that the LANDMARK_SCALE_PERCENTILE of the
+        # training boxes' densities is 1, then clipped to 0..1. If that percentile is 0 (most training boxes have no
+        # landmark), the largest training density is 1 instead. A logistic regression of background vs field on the
+        # scaled density and (with at least two training pages) the new ink fraction against the blank form of the
+        # training pages and their interaction gives P(not background), the k-NN feature (see ContentModel)
+        self.use_landmarks = uses_content_feature(pooled_training_annotations, weights)
         if self.use_landmarks:
             train_density = np.concatenate([landmark_density(ann) for ann in pooled_training_annotations])
             scale = float(np.percentile(train_density, LANDMARK_SCALE_PERCENTILE))
             if scale <= 0:
                 scale = float(train_density.max())
             self.landmark_scale = scale if scale > 0 else 1.0
-            train_landmarks = self._landmark_feature(train_density)
+            if blank is None:
+                blank = training_blank_form(pooled_training_annotations, weights)
+            self.content = ContentModel(pooled_training_annotations, self.landmark_scale, blank)
+            train_landmarks = self._content_feature(self.content.train_inputs)
         else:
             train_landmarks = np.zeros((len(train), 0))
 
@@ -622,9 +789,15 @@ class UnaryModel:
                           box["w"] * w["w"], box["h"] * w["h"]]
                          for _, box in boxes])
 
-    def _landmark_feature(self, density):
-        """(n, 1) weighted landmark feature, density / landmark_scale clipped to 0..1"""
-        return (np.minimum(density / self.landmark_scale, 1.0) * self.weights["landmarks"])[:, None]
+    def _content_feature(self, inputs):
+        """(n, 1) weighted content feature: P(not background) of ContentModel inputs, times weights["landmarks"]"""
+        return (self.content.probability(inputs) * self.weights["landmarks"])[:, None]
+
+    def content_probability(self, annotation):
+        """P(not background) of the boxes of an annotation (ContentModel), None if the feature is not used"""
+        if not self.use_landmarks:
+            return None
+        return self.content.probability(self.content.inputs(annotation))
 
     def feature_names(self):
         """Names of the k-NN feature columns (of the matrices of explain() and train_feats)"""
@@ -636,7 +809,7 @@ class UnaryModel:
         """
         Multiplier of every k-NN feature column: column = raw feature * scale, so raw = column / scale. Geometry: its
         weight. HoG: weights["hog"]. PCA: weights["pca"] / sqrt(total explained variance) (the raw PCA features are
-        whitened). Landmarks: weights["landmarks"] (the raw feature is the landmark density / landmark_scale, 0..1).
+        whitened). Landmarks: weights["landmarks"] (the raw feature is the content probability of ContentModel, 0..1).
         """
         w = self.weights
         scales = [w["x0"], w["y0"], w["x1"], w["y1"], w["w"], w["h"]]
@@ -651,7 +824,8 @@ class UnaryModel:
         return {"feature_names": self.feature_names(), "feature_scales": self.feature_scales(),
                 "labels": list(self.labels), "k": self.k, "appearance": self.appearance,
                 "weights": dict(self.weights), "boxes": self.train_boxes, "features": self.train_feats,
-                "landmark_scale": getattr(self, "landmark_scale", None)}
+                "landmark_scale": getattr(self, "landmark_scale", None),
+                "content_model": self.content.summary() if self.content is not None else None}
 
     def __call__(self, test_annotation):
         details = self.explain(test_annotation)
@@ -686,11 +860,7 @@ class UnaryModel:
         else:
             test_appearance = np.zeros((len(test), 0))
         if self.use_landmarks:
-            density = landmark_density(test_annotation)
-            if density is None:
-                raise ValueError("the unary model uses landmark counts (the training pages have \"landmarks\"), "
-                                 "but the test annotation has no \"landmarks\"")
-            test_landmarks = self._landmark_feature(density)
+            test_landmarks = self._content_feature(self.content.inputs(test_annotation))
         else:
             test_landmarks = np.zeros((len(test), 0))
         test_feats = np.hstack([self._geometry(test), test_appearance, test_landmarks])
