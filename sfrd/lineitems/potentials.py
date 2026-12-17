@@ -60,11 +60,15 @@ LANDMARK_SCALE_PERCENTILE = 95
 # boxes have a finite density
 MIN_LANDMARK_AREA = 1e-6
 
-# new ink (see blank_form(), new_ink_fraction()): gray levels below INK_THRESHOLD are ink. A pixel of the blank form is
-# template ink if it is ink on at least BLANK_DARK_FRACTION of the pages (at least 2 pages are needed), and the
-# template ink is grown by BLANK_GROW pixels (square kernel) to tolerate residual misalignment. At most
-# BLANK_MAX_PAGES pages (the first ones, i.e. the closest templates) are used.
-INK_THRESHOLD = 128
+# new ink (see blank_form(), new_ink_fraction()): gray levels at or below the ink threshold of the image are ink. The
+# threshold is chosen per image (see ink_mask()): INK_THRESHOLD "otsu" is Otsu's threshold of the image's gray levels,
+# clipped to INK_THRESHOLD_RANGE (so that a page with little ink, e.g. a blank page, does not get a threshold inside
+# the paper's own gray levels), or a number for a fixed threshold. A pixel of the blank form is template ink if it is
+# ink on at least BLANK_DARK_FRACTION of the pages (at least 2 pages are needed), and the template ink is grown by
+# BLANK_GROW pixels (square kernel) to tolerate residual misalignment. At most BLANK_MAX_PAGES pages (the first ones,
+# i.e. the closest templates) are used.
+INK_THRESHOLD = "otsu"
+INK_THRESHOLD_RANGE = (32, 200)
 BLANK_DARK_FRACTION = 0.8
 BLANK_GROW = 5
 BLANK_MAX_PAGES = 64
@@ -541,23 +545,47 @@ def _gray(image, shape=None):
     return gray
 
 
-def blank_form(images, dark_fraction=BLANK_DARK_FRACTION, grow=BLANK_GROW, max_pages=BLANK_MAX_PAGES):
+def ink_threshold(gray, threshold=INK_THRESHOLD, clip=INK_THRESHOLD_RANGE):
+    """
+    Ink threshold of one uint8 gray image (pixels <= threshold are ink): a number as is, or "otsu" for Otsu's
+    threshold of the image clipped to clip = (low, high), so that the threshold follows the paper and ink tones of
+    each scan (yellowed paper, faint or colored ink, scanner exposure)
+    """
+    if isinstance(threshold, str):
+        if threshold != "otsu":
+            raise ValueError(f"unknown ink threshold {threshold!r}, use 'otsu' or a number")
+        t, _ = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+        return float(np.clip(t, *clip))
+    return float(threshold)
+
+
+def ink_mask(image, shape=None, threshold=INK_THRESHOLD, clip=INK_THRESHOLD_RANGE):
+    """Boolean ink mask of an image (resized to shape = (h, w) if given), with its own threshold (ink_threshold())"""
+    gray = _gray(image, shape)
+    return gray <= ink_threshold(gray, threshold, clip)
+
+
+def blank_form(images, dark_fraction=BLANK_DARK_FRACTION, grow=BLANK_GROW, max_pages=BLANK_MAX_PAGES,
+               threshold=INK_THRESHOLD):
     """
     The blank form of aligned pages of one template (images in one frame, e.g. the pooled training pages warped into
     the frame of their root): printed template ink is dark on (nearly) every page, written content only on its own
-    page. A pixel is template ink if it is ink on at least dark_fraction of the pages: the blank form takes the
-    m-th darkest value of the pixel over the pages, m = ceil(dark_fraction * n) (the lightest one for 2..4 pages at
-    the default 0.8). The dark areas are then grown by grow pixels (erosion of the gray image) so that slightly
-    misaligned print is still explained. Images are resized to the size of the first one.
-    Returns a uint8 gray image, or None with fewer than 2 images (no way to tell print from writing).
+    page. Every page is binarized with its own ink threshold (ink_mask()), and a pixel is template ink if it is ink on
+    at least m = ceil(dark_fraction * n) of the n pages (all of them for 2..4 pages at the default 0.8). The template
+    ink is then grown by grow pixels so that slightly misaligned print is still explained. Images are resized to the
+    size of the first one.
+    Returns a uint8 image, 0 for template ink and 255 elsewhere, or None with fewer than 2 images (no way to tell
+    print from writing).
     """
     images = [image for image in images if image is not None][:max_pages]
     if len(images) < 2:
         return None
     shape = images[0].shape[:2]
-    gray = np.stack([_gray(image, shape) for image in images])
-    m = min(len(gray), max(1, int(np.ceil(dark_fraction * len(gray) - 1e-9))))
-    blank = np.partition(gray, m - 1, axis=0)[m - 1]  # m-th smallest (darkest) value of every pixel
+    counts = np.zeros(shape, np.uint16)
+    for image in images:
+        counts += ink_mask(image, shape, threshold)
+    m = min(len(images), max(1, int(np.ceil(dark_fraction * len(images) - 1e-9))))
+    blank = np.where(counts >= m, 0, 255).astype(np.uint8)
     if grow > 1:
         blank = cv2.erode(blank, np.ones((grow, grow), np.uint8))
     return blank
@@ -565,8 +593,8 @@ def blank_form(images, dark_fraction=BLANK_DARK_FRACTION, grow=BLANK_GROW, max_p
 
 def new_ink_fraction(image, boxes, blank, threshold=INK_THRESHOLD):
     """
-    Fraction of the ink (gray < threshold) inside each box that the blank form does not explain (the blank form is
-    not ink there): about 0 for printed template text, about 1 for written content. Boxes are dicts with relative
+    Fraction of the ink inside each box (ink_mask(): the image's own threshold) that the blank form does not explain
+    (blank_form() is not template ink there): about 0 for printed template text, about 1 for written content. Boxes are dicts with relative
     x, y, w, h in the frame of the blank form; the image is resized to the blank form if needed. A box without ink
     gets 0. Returns (n_boxes,) float64.
     """
@@ -574,8 +602,8 @@ def new_ink_fraction(image, boxes, blank, threshold=INK_THRESHOLD):
     if not len(boxes):
         return out
     H, W = blank.shape[:2]
-    ink = _gray(image, (H, W)) < threshold
-    new = ink & (blank >= threshold)
+    ink = ink_mask(image, (H, W), threshold)
+    new = ink & (blank > 0)
     I_ink = cv2.integral(ink.astype(np.uint8)).astype(np.int64)
     I_new = cv2.integral(new.astype(np.uint8)).astype(np.int64)
     b = np.array([[box["x"], box["y"], box["x"] + box["w"], box["y"] + box["h"]] for box in boxes], dtype=np.float64)

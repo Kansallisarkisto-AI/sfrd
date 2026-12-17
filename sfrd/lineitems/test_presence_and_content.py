@@ -10,7 +10,7 @@ from . import optimization
 from .inference import PreparedTraining, label_page_prepared
 from .optimization import fit_model
 from .potentials import (BACKGROUND_LABEL, ContentModel, blank_form, field_presence_penalties, fit_unary,
-                         new_ink_fraction)
+                         ink_mask, ink_threshold, new_ink_fraction)
 
 H, W = 200, 400
 
@@ -244,3 +244,39 @@ def test_prepared_training_presence_and_shared_blank():
         del box["label"]
     result = label_page_prepared(test, prepared, drop_small=False)
     assert result["labels"][-2:] == ["A", "A"]
+
+
+# --- per image ink threshold ----------------------------------------------------------------------------------------
+
+def scan(page_image, paper, ink_level):
+    """A page image as if scanned with other tones: white -> paper, black -> ink_level"""
+    gray = page_image[:, :, 0].astype(np.float64) / 255
+    out = (ink_level + gray * (paper - ink_level)).astype(np.uint8)
+    return np.dstack([out] * 3)
+
+
+def test_ink_threshold_follows_the_scan():
+    page = form_page([(0.3, 0.3, 0.1, 0.04)])["image"]
+    for paper, ink_level in [(255, 0), (190, 120), (235, 170)]:  # clean, dark scan, faint ink on light paper
+        image = scan(page, paper, ink_level)
+        t = ink_threshold(image[:, :, 0])
+        assert ink_level <= t < paper
+        np.testing.assert_array_equal(ink_mask(image), page[:, :, 0] == 0)
+    # a blank page has no ink, a number is a fixed threshold, other strings are refused
+    assert not ink_mask(np.full((50, 50), 240, np.uint8)).any()
+    assert ink_threshold(np.zeros((5, 5), np.uint8), 100) == 100
+    with pytest.raises(ValueError):
+        ink_threshold(np.zeros((5, 5), np.uint8), "mean")
+
+
+def test_new_ink_with_differently_exposed_pages():
+    # the training pages and the test page are scanned with different tones; a fixed threshold of 128 sees no ink on
+    # the faint scans (ink at 170 and 175)
+    tones = [(255, 0), (200, 110), (240, 170)]
+    pages = [scan(form_page([(0.3, 0.1 + 0.2 * k, 0.1, 0.04)])["image"], *tone) for k, tone in enumerate(tones)]
+    blank = blank_form(pages)
+    test = scan(form_page([(0.3, 0.7, 0.1, 0.04)])["image"], 245, 175)
+    fraction = new_ink_fraction(test, [as_box(PRINTED[0]), as_box((0.3, 0.7, 0.1, 0.04))], blank)
+    assert fraction[0] < 0.05 and fraction[1] > 0.95
+    fixed = new_ink_fraction(test, [as_box((0.3, 0.7, 0.1, 0.04))], blank_form(pages, threshold=128), threshold=128)
+    assert fixed[0] == 0  # the faint writing is not ink at a fixed 128
