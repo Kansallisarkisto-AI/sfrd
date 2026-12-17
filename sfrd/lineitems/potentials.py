@@ -32,10 +32,9 @@ from scipy.stats import gaussian_kde
 BACKGROUND_LABEL = "background"
 
 # multiplier weights for the k-NN features in unary_potential()
-# x0, y0 (top left corner), x1, y1 (bottom right corner) and w, h (width and height) are relative to page size.
-# y0, y1 could be weighted down because line item rows move vertically (the table can also start at a different height on
+# cx, cy: the centroid (center) of the token's bounding box, relative to page size.
+# cy could be weighted down because line item rows move vertically (the table can also start at a different height on
 # different pages). Position differences are ~0.01-0.1.
-# Defaults were chosen on raw VRDU ad-buy form pages (tokens, label_balance 0.5)
 # landmarks: the content probability of the box, P(not background) of a logistic regression fitted on the training boxes
 # of the template component (see ContentModel): from the landmark density (stable visual features, i.e. alignment
 # landmarks, inside the box per box area, see landmark_density(); many landmarks mean printed template content) and the
@@ -43,7 +42,10 @@ BACKGROUND_LABEL = "background"
 # box, see new_ink_fraction(); handwritten or typed content) and their interaction. In 0..1, with a large weight, so that printed template text and written
 # content are far apart in the k-NN whatever their positions. The feature is only used when every training annotation
 # has "landmarks". The key keeps its old name so that --landmark_weight and saved feature tables still work.
-DEFAULT_KNN_WEIGHTS = {"x0": 1.0, "y0": 1.0, "x1": 1.0, "y1": 1.0, "w": 0.25, "h": 0.25, "landmarks": 5.0}
+DEFAULT_KNN_WEIGHTS = {"cx": 1.0, "cy": 1.0, "landmarks": 5.0}
+
+# geometry columns of the k-NN features, in order (see UnaryModel._geometry())
+GEOMETRY_FEATURES = ("cx", "cy")
 
 # percentile of the training boxes' landmark densities that is mapped to 1 by the landmark feature (larger ones clip)
 LANDMARK_SCALE_PERCENTILE = 95
@@ -665,7 +667,7 @@ def unary_potential(test_annotation, pooled_training_annotations, k=1, weights=N
     """
     Calculate unary potential for different possible labels of bounding boxes in test_annotation based on k-NN to the training annotation
 
-    k-NN features: top left corner (x0, y0), bottom right corner (x1, y1), width and height (w, h), each multiplied by its weight (weights overrides DEFAULT_KNN_WEIGHTS key by key).
+    k-NN features: the centroid of the box (cx, cy), each multiplied by its weight (weights overrides DEFAULT_KNN_WEIGHTS key by key).
     If every training annotation has "landmarks" (stable visual features of the root template, see
     landmark_counts()) and weights["landmarks"] > 0, the content probability of the box is one more feature (see
     ContentModel): P(not background) of a logistic regression fitted on the training boxes, from the landmark density
@@ -703,7 +705,7 @@ class UnaryModel:
         unknown = set(weights or {}) - set(DEFAULT_KNN_WEIGHTS)
         if unknown:
             raise ValueError(f"unknown k-NN weight keys {sorted(unknown)}, use {sorted(DEFAULT_KNN_WEIGHTS)} "
-                             "(the geometry features are x0, y0, x1, y1, w, h; x, y are now x0, y0)")
+                             "(the geometry features are the box centroid cx, cy)")
         self.weights = weights = {**DEFAULT_KNN_WEIGHTS, **(weights or {})}
         self.labels = labels = label_list(pooled_training_annotations)
         self.smoothing = smoothing
@@ -720,7 +722,7 @@ class UnaryModel:
         self.use_landmarks, self.content = False, None
         if not train:
             self.nn = None
-            self.train_feats = np.zeros((0, 6))
+            self.train_feats = np.zeros((0, len(GEOMETRY_FEATURES)))
             return
         train_labels = [box["label"] for _, box in train]
 
@@ -757,10 +759,8 @@ class UnaryModel:
 
     def _geometry(self, boxes):
         w = self.weights
-        return np.array([[box["x"] * w["x0"], box["y"] * w["y0"],
-                          (box["x"] + box["w"]) * w["x1"], (box["y"] + box["h"]) * w["y1"],
-                          box["w"] * w["w"], box["h"] * w["h"]]
-                         for _, box in boxes])
+        return np.array([[(box["x"] + box["w"] / 2) * w["cx"], (box["y"] + box["h"] / 2) * w["cy"]]
+                         for _, box in boxes]).reshape(-1, len(GEOMETRY_FEATURES))
 
     def _content_feature(self, inputs):
         """(n, 1) weighted content feature: P(not background) of ContentModel inputs, times weights["landmarks"]"""
@@ -774,7 +774,7 @@ class UnaryModel:
 
     def feature_names(self):
         """Names of the k-NN feature columns (of the matrices of explain() and train_feats)"""
-        names = ["x0", "y0", "x1", "y1", "w", "h"]
+        names = list(GEOMETRY_FEATURES)
         return names + (["landmarks"] if self.use_landmarks else [])
 
     def feature_scales(self):
@@ -783,7 +783,7 @@ class UnaryModel:
         weight. Landmarks: weights["landmarks"] (the raw feature is the content probability of ContentModel, 0..1).
         """
         w = self.weights
-        scales = [w["x0"], w["y0"], w["x1"], w["y1"], w["w"], w["h"]]
+        scales = [w[name] for name in GEOMETRY_FEATURES]
         if self.use_landmarks:
             scales.append(w["landmarks"])
         return np.array(scales, dtype=np.float64)

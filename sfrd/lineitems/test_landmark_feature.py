@@ -108,7 +108,7 @@ def _training(landmarks=True):
     return pages
 
 
-NO_GEOMETRY = {"x0": 0, "y0": 0, "x1": 0, "y1": 0, "w": 0, "h": 0}
+NO_GEOMETRY = {"cx": 0, "cy": 0}
 
 
 def test_unary_uses_landmark_feature():
