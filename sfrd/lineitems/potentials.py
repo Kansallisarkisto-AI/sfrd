@@ -38,8 +38,8 @@ BACKGROUND_LABEL = "background"
 # landmarks: the content probability of the box, P(not background) of a logistic regression fitted on the training boxes
 # of the template component (see ContentModel): from the landmark density (stable visual features, i.e. alignment
 # landmarks, inside the box per box area, see landmark_density(); many landmarks mean printed template content) and the
-# new ink fraction (dark pixels of the box that the blank form of the component does not explain, per pixel of the
-# box, see new_ink_fraction(); handwritten or typed content) and their interaction. In 0..1, with a large weight, so that printed template text and written
+# new ink count (number of dark pixels of the box that the blank form of the component does not explain, see
+# new_ink_count(); handwritten or typed content) and their interaction. In 0..1, with a large weight, so that printed template text and written
 # content are far apart in the k-NN whatever their positions. The feature is only used when every training annotation
 # has "landmarks". The key keeps its old name so that --landmark_weight and saved feature tables still work.
 DEFAULT_KNN_WEIGHTS = {"cx": 1.0, "cy": 1.0, "landmarks": 1.0}
@@ -562,18 +562,10 @@ def blank_form(images, ink_fraction=BLANK_INK_FRACTION, grow=BLANK_GROW, max_pag
     return np.where(votes > ink_fraction * len(images), 0, 255).astype(np.uint8)
 
 
-def new_ink_fraction(image, boxes, blank, threshold=INK_THRESHOLD):
-    """
-    Number of new ink pixels inside each box divided by the number of pixels of the box: ink (ink_mask(): the
-    image's own threshold) that the blank form does not explain (blank_form() is not template ink there). About 0
-    for printed template text, and the ink coverage of the box for written content (a box that is filled with
-    writing gets more than one with a stray new pixel, which a fraction of the box's ink would score 1). Boxes are
-    dicts with relative x, y, w, h in the frame of the blank form, counted in whole pixels (at least one, clipped to
-    the image); the image is resized to the blank form if needed. Returns (n_boxes,) float64 in 0..1.
-    """
-    out = np.zeros(len(boxes))
+def _new_ink_sums(image, boxes, blank, threshold):
+    """(new ink pixels, box pixels) of each box, see new_ink_fraction() and new_ink_count()"""
     if not len(boxes):
-        return out
+        return np.zeros(len(boxes)), np.ones(len(boxes))
     H, W = blank.shape[:2]
     new = ink_mask(image, (H, W), threshold) & (blank > 0)
     I_new = cv2.integral(new.astype(np.uint8)).astype(np.int64)
@@ -583,11 +575,31 @@ def new_ink_fraction(image, boxes, blank, threshold=INK_THRESHOLD):
     y0 = np.clip(np.floor(b[:, 1] * H + eps), 0, H - 1).astype(np.int64)
     x1 = np.clip(np.maximum(np.ceil(b[:, 2] * W - eps), x0 + 1), 1, W).astype(np.int64)
     y1 = np.clip(np.maximum(np.ceil(b[:, 3] * H - eps), y0 + 1), 1, H).astype(np.int64)
+    count = I_new[y1, x1] - I_new[y0, x1] - I_new[y1, x0] + I_new[y0, x0]
+    return count.astype(np.float64), ((x1 - x0) * (y1 - y0)).astype(np.float64)
 
-    def box_sum(I):
-        return I[y1, x1] - I[y0, x1] - I[y1, x0] + I[y0, x0]
 
-    return box_sum(I_new) / ((x1 - x0) * (y1 - y0))
+def new_ink_count(image, boxes, blank, threshold=INK_THRESHOLD):
+    """
+    Number of new ink pixels inside each box (not divided by the box's size): ink (ink_mask(): the image's own
+    threshold) that the blank form does not explain (blank_form() is not template ink there). 0 for printed template
+    text, and the number of written pixels for written content. Boxes as in new_ink_fraction(), counted in pixels of
+    the blank form. Returns (n_boxes,) float64 >= 0. Input of the content logistic regression (content_inputs()).
+    """
+    return _new_ink_sums(image, boxes, blank, threshold)[0]
+
+
+def new_ink_fraction(image, boxes, blank, threshold=INK_THRESHOLD):
+    """
+    Number of new ink pixels inside each box divided by the number of pixels of the box: ink (ink_mask(): the
+    image's own threshold) that the blank form does not explain (blank_form() is not template ink there). About 0
+    for printed template text, and the ink coverage of the box for written content (a box that is filled with
+    writing gets more than one with a stray new pixel, which a fraction of the box's ink would score 1). Boxes are
+    dicts with relative x, y, w, h in the frame of the blank form, counted in whole pixels (at least one, clipped to
+    the image); the image is resized to the blank form if needed. Returns (n_boxes,) float64 in 0..1.
+    """
+    count, area = _new_ink_sums(image, boxes, blank, threshold)
+    return count / area
 
 
 def uses_content_feature(pooled_training_annotations, weights=None):
@@ -630,14 +642,14 @@ def content_inputs(annotation, landmark_scale, blank):
     """
     (n_boxes, 3) inputs of the content logistic regression of the boxes of an annotation (needs "landmarks"), in the
     frame of one template component: [d, i, d * i] with d = landmark density / landmark_scale clipped to 0..1 and
-    i = new ink fraction against the blank form of the component (see ContentModel)
+    i = new ink pixel count against the blank form of the component (new_ink_count(), see ContentModel)
     """
     density = landmark_density(annotation)
     if density is None:
         raise ValueError("the unary model uses landmark counts (the training pages have \"landmarks\"), "
                          "but the test annotation has no \"landmarks\"")
     d = np.minimum(density / landmark_scale, 1.0)
-    i = new_ink_fraction(annotation["image"], annotation["boxes"], blank)
+    i = new_ink_count(annotation["image"], annotation["boxes"], blank)
     return np.stack([d, i, d * i], axis=1)
 
 
@@ -715,7 +727,7 @@ class ContentModel:
     P(not background) of OCR boxes in the frame of one template component, a logistic regression (ContentRegression)
     fitted on the training boxes (background vs any field). Inputs, see inputs():
       d = landmark density / landmark_scale clipped to 0..1 (printed template content has many landmarks)
-      i = new ink pixels against the blank form per pixel of the box (written content is new ink)
+      i = number of new ink pixels against the blank form in the box (written content is new ink)
     and features [d, i, d * i]. blank: the blank form (training_blank_form(), which can add unlabeled pages of the
     template); None makes it from the training page images. With a single training page and no other pages, the page
     is its own blank form: i is 0 on every training box, so the fit gives i (and d * i) no weight.
@@ -764,7 +776,7 @@ def unary_potential(test_annotation, pooled_training_annotations, k=3, weights=N
     landmark_counts()) and weights["landmarks"] > 0, the content probability of the box is one more feature (see
     ContentModel): P(not background) of a logistic regression fitted on the training boxes, from the landmark density
     (landmark_density() divided by the LANDMARK_SCALE_PERCENTILE of the training boxes' densities, clipped to 0..1)
-    and the new ink fraction against the blank form (new_ink_fraction()) and the interaction of the two. The test annotation then needs "landmarks" too, and its image in the frame of the training
+    and the new ink pixel count against the blank form (new_ink_count()) and the interaction of the two. The test annotation then needs "landmarks" too, and its image in the frame of the training
     pages. Set weights={"landmarks": 0} to turn it off.
     blank: the blank form (training_blank_form()), if already computed; None computes it from the training pages.
     content_regression: a ContentRegression fitted on the training boxes of every template component
@@ -827,7 +839,7 @@ class UnaryModel:
         # have them too). Densities (landmarks per box area) are scaled so that the LANDMARK_SCALE_PERCENTILE of the
         # training boxes' densities is 1, then clipped to 0..1. If that percentile is 0 (most training boxes have no
         # landmark), the largest training density is 1 instead. A logistic regression of background vs field on the
-        # scaled density, the new ink fraction against the blank form and their interaction gives P(not background),
+        # scaled density, the new ink pixel count against the blank form and their interaction gives P(not background),
         # the k-NN feature (see ContentModel). With content_regression (a ContentRegression fitted on the training boxes
         # of every template component) that regression is used instead of fitting one on these pages
         self.use_landmarks = uses_content_feature(pooled_training_annotations, weights)

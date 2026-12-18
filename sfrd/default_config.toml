@@ -42,8 +42,9 @@ max_iters = 5000
 confidence = 0.999
 # minimum fraction of the root's stable features (landmarks) that must be inliers, in addition to min_matches
 min_inlier_ratio = 0.05
-# if landmark-based alignment fails (too few landmark matches), fall back to the transform from the pairwise graph
+# if landmark-based alignment fails (too few landmark matches), fall back to the chained transform from the pairwise graph
 # (unverified by landmark inliers, can align pages that share only e.g. headers/footers with the root)
+# combine with graph_fallback_min_inlier_ratio to add a separate inlier gate to reduce the risk of uncertain alignments
 graph_fallback = true
 # inlier ratio gate of graph_fallback: every pairwise alignment on the page's chain to the root must have at least
 # this inlier ratio (inliers/Lowe-filtered matches), otherwise the page stays unaligned. 0 disables the gate
