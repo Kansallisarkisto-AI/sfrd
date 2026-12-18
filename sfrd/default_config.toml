@@ -14,7 +14,7 @@ num_trees = 5
 
 [prefiltering]
 # number of nearest neighbors selected in prefiltering (usually 12)
-k = 12
+k = 48
 # number of bytes in pHash, which can be visualized as a square black and white image with a width of sqrt(phash_bytes*8)
 phash_bytes = 32
 # whether to use PCA representation of thumbnail-sized image for prefiltering or to use phash representation
