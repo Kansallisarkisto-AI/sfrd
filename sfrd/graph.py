@@ -13,7 +13,8 @@ mat_type = types.float64[:, ::1]
 edge_tuple_type = types.Tuple((
     types.int64,   # neighbor
     mat_type,      # transform
-    types.float64    # edge weight/cost
+    types.float64,   # edge weight/cost
+    types.float64    # pairwise inlier ratio
 ))
 
 heap_tuple_type = types.Tuple((
@@ -59,6 +60,9 @@ def propagate_transforms_multi_source_dijkstra_numba(
             owner: Dict mapping node index to the root that reached it
                 with minimum cost.
             dist: Dict mapping node index to shortest-path cost.
+            min_ratio: Dict mapping node index to the smallest pairwise
+                inlier ratio on its shortest path to the owner root
+                (1.0 for the roots), e.g. for gating the graph fallback.
     """
     # initialize adjacency
     adj = List()
@@ -80,8 +84,9 @@ def propagate_transforms_multi_source_dijkstra_numba(
         cost = -math.log(p) + float(hop_penalty)
 
         # T[v] = T[u] @ (v -> u), so adjacency stores transform neighbor -> current
-        adj[i].append((j, M_ji, cost))
-        adj[j].append((i, M_ij, cost))
+        ratio = float(inlier_ratio)
+        adj[i].append((j, M_ji, cost, ratio))
+        adj[j].append((i, M_ij, cost, ratio))
 
     # transforms dict
     T = Dict.empty(
@@ -96,6 +101,10 @@ def propagate_transforms_multi_source_dijkstra_numba(
         key_type=types.int64,
         value_type=types.float64,
     )
+    min_ratio = Dict.empty(
+        key_type=types.int64,
+        value_type=types.float64,
+    )
 
     heap = List.empty_list(heap_tuple_type)
 
@@ -107,6 +116,7 @@ def propagate_transforms_multi_source_dijkstra_numba(
         T[r] = I.copy()
         owner[r] = r
         dist[r] = 0.0
+        min_ratio[r] = 1.0
         heapq.heappush(heap, (0.0, r, r))  # (dist, root_owner, node)
 
     heapq.heapify(heap)
@@ -119,7 +129,7 @@ def propagate_transforms_multi_source_dijkstra_numba(
         if root_u != owner.get(u):
             continue
 
-        for v, M_v_to_u, edge_cost in adj[u]:
+        for v, M_v_to_u, edge_cost, edge_ratio in adj[u]:
             new_dist = d_u + edge_cost
 
             old_dist = dist.get(v, float("inf"))
@@ -132,9 +142,10 @@ def propagate_transforms_multi_source_dijkstra_numba(
                 dist[v] = new_dist
                 owner[v] = root_u
                 T[v] = compose_affine_numba(T[u], M_v_to_u)
+                min_ratio[v] = min(min_ratio[u], edge_ratio)
                 heapq.heappush(heap, (new_dist, root_u, v))
 
-    return T, owner, dist
+    return T, owner, dist, min_ratio
 
 
 def build_tracks_and_canonical(feats, edges, T_to_root, min_support=3, strict=False):

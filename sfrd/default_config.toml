@@ -45,6 +45,9 @@ min_inlier_ratio = 0.05
 # if landmark-based alignment fails (too few landmark matches), fall back to the transform from the pairwise graph
 # (unverified by landmark inliers, can align pages that share only e.g. headers/footers with the root)
 graph_fallback = false
+# inlier ratio gate of graph_fallback: every pairwise alignment on the page's chain to the root must have at least
+# this inlier ratio (inliers/Lowe-filtered matches), otherwise the page stays unaligned. 0 disables the gate
+graph_fallback_min_inlier_ratio = 0.3
 
 # Thin plate spline post-transform with regularization
 [thinplate]

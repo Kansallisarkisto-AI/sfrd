@@ -613,6 +613,8 @@ _final_T_to_roots = None  # final_alignment_all_roots(): root index -> T_to_root
 _final_min_matches = None
 _final_min_inlier_ratio = None
 _final_graph_fallback = None
+_final_graph_fallback_min_inlier_ratio = None
+_final_path_min_ratios = None  # page index -> smallest pairwise inlier ratio on its path to the owner root
 
 def _align_worker(page_idx):
     """
@@ -630,7 +632,7 @@ def _align_worker(page_idx):
     global _final_all_images, _final_feats, _final_kpnode_to_lm, _final_lm_canon
     global _final_T_to_root, _final_root_ph, _final_root_index, _final_s_root_small
     global _final_n_roots, _final_ransac_threshold, _final_min_matches, _final_min_inlier_ratio
-    global _final_graph_fallback
+    global _final_graph_fallback, _final_graph_fallback_min_inlier_ratio, _final_path_min_ratios
 
     if page_idx < _final_n_roots:
         return None
@@ -675,6 +677,13 @@ def _align_worker(page_idx):
 
         if M_small is None:
             return None
+
+        # inlier ratio gate: every pairwise alignment on the chain to the root must have at least this inlier ratio
+        # (pages linked to the root only through a weak edge, e.g. a shared header or stamp, are left unaligned)
+        if _final_graph_fallback_min_inlier_ratio:
+            path_ratio = (_final_path_min_ratios or {}).get(page_idx, 0.0)
+            if path_ratio < _final_graph_fallback_min_inlier_ratio:
+                return None
 
         M_full = lift_affine_to_fullres(
             M_small,
@@ -742,6 +751,8 @@ def final_alignment_parallel(
     processes=None,
     min_inlier_ratio=0.0,
     graph_fallback=True,
+    graph_fallback_min_inlier_ratio=0.0,
+    path_min_ratios=None,
 ):
     """
     Runs landmark-based final alignment in parallel.
@@ -758,6 +769,10 @@ def final_alignment_parallel(
         ransac_threshold: RANSAC reprojection threshold.
         min_inlier_ratio: Minimum fraction of the root's landmarks that must be RANSAC inliers.
         graph_fallback: If landmark-based estimation fails, use the transform to root from the pairwise graph.
+        graph_fallback_min_inlier_ratio: Inlier ratio gate of the fallback: the smallest pairwise inlier ratio on
+            the page's path to the root must be at least this (0 disables the gate).
+        path_min_ratios: Mapping from page index to the smallest pairwise inlier ratio on its path to its owner
+            root (from propagate_transforms_multi_source_dijkstra_numba()), needed by the gate.
         processes: Number of worker processes.
 
     Returns:
@@ -766,7 +781,7 @@ def final_alignment_parallel(
     global _final_all_images, _final_feats, _final_kpnode_to_lm, _final_lm_canon
     global _final_T_to_root, _final_root_ph, _final_root_index, _final_s_root_small
     global _final_n_roots, _final_ransac_threshold, _final_min_matches, _final_min_inlier_ratio
-    global _final_graph_fallback
+    global _final_graph_fallback, _final_graph_fallback_min_inlier_ratio, _final_path_min_ratios
 
     _final_all_images = all_images
     _final_feats = feats
@@ -781,6 +796,8 @@ def final_alignment_parallel(
     _final_min_matches = min_matches
     _final_min_inlier_ratio = min_inlier_ratio
     _final_graph_fallback = graph_fallback
+    _final_graph_fallback_min_inlier_ratio = graph_fallback_min_inlier_ratio
+    _final_path_min_ratios = path_min_ratios
 
     page_indices = range(n_roots, len(all_images))
 
@@ -830,6 +847,8 @@ def final_alignment_all_roots(
     processes=None,
     min_inlier_ratio=0.0,
     graph_fallback=True,
+    graph_fallback_min_inlier_ratio=0.0,
+    path_min_ratios=None,
 ):
     """
     final_alignment_parallel() for several roots in one process pool.
@@ -839,14 +858,14 @@ def final_alignment_all_roots(
         kpnode_to_lm: Mapping from keypoints to landmark IDs, shared by the roots (see build_track_components()).
         lm_canons: Mapping from root index to that root's canonical landmark coordinates.
         T_to_roots: Mapping from root index to that root's mapping from image index to root transform.
-        Others as in final_alignment_parallel().
+        Others as in final_alignment_parallel() (graph_fallback_min_inlier_ratio, path_min_ratios too).
 
     Returns:
         dict: Mapping from root index to {page index: alignment result tuple}, for every root of lm_canons.
     """
     global _final_all_images, _final_feats, _final_kpnode_to_lm, _final_lm_canons, _final_T_to_roots
     global _final_n_roots, _final_ransac_threshold, _final_min_matches, _final_min_inlier_ratio
-    global _final_graph_fallback
+    global _final_graph_fallback, _final_graph_fallback_min_inlier_ratio, _final_path_min_ratios
 
     _final_all_images = all_images
     _final_feats = feats
@@ -858,6 +877,8 @@ def final_alignment_all_roots(
     _final_min_matches = min_matches
     _final_min_inlier_ratio = min_inlier_ratio
     _final_graph_fallback = graph_fallback
+    _final_graph_fallback_min_inlier_ratio = graph_fallback_min_inlier_ratio
+    _final_path_min_ratios = path_min_ratios
 
     T_q = {root_index: {} for root_index in lm_canons}
     if not tasks:
@@ -964,7 +985,7 @@ def align_pages(
 
     print("Starting dijkstra")
     # One global propagation: all roots compete simultaneously
-    T_all, owner, dist = propagate_transforms_multi_source_dijkstra_numba(
+    T_all, owner, dist, path_min_ratios = propagate_transforms_multi_source_dijkstra_numba(
         len(feats),
         root_indices_numba,  # _numba
         edges_numba,  # _numba
@@ -972,6 +993,10 @@ def align_pages(
         prob_floor=1e-6,
         inlier_tau=float(config["transform_propagation"].get("inlier_tau", 0.0)),
     )
+
+    graph_fallback = config["ransac_final"].get("graph_fallback", False)
+    graph_fallback_min_inlier_ratio = float(config["ransac_final"].get("graph_fallback_min_inlier_ratio", 0.3))
+    path_min_ratios = dict(path_min_ratios)  # plain dict for the worker processes
 
     # numba variants not needed after this
     del edges_numba
@@ -986,7 +1011,6 @@ def align_pages(
     kpnode_to_lm, components, image_components = build_track_components(edges)
     min_support = config["page_alignment"]["min_support"]
     min_matches = config["ransac_final"]["min_matches"]
-    graph_fallback = config["ransac_final"].get("graph_fallback", False)
 
     component_image_counts = {}  # component -> {image: number of its keypoints in the component}
 
@@ -1032,7 +1056,9 @@ def align_pages(
         min_matches=min_matches,
         ransac_threshold=config["ransac_final"]["pixel_threshold"],
         min_inlier_ratio=config["ransac_final"].get("min_inlier_ratio", 0.0),
-        graph_fallback=graph_fallback
+        graph_fallback=graph_fallback,
+        graph_fallback_min_inlier_ratio=graph_fallback_min_inlier_ratio,
+        path_min_ratios=path_min_ratios,
     )
     T_q_list = [final_per_root[root_idx] for root_idx in root_indices]  # in root order, as the merge below expects
 

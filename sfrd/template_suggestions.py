@@ -86,7 +86,7 @@ def suggest_templates(all_images: typing.List[Path], image_count_threshold=2, sa
                 root_indices_numba = List([node])  # numba typed list
 
                 # try using node as root
-                _, _, dist = propagate_transforms_multi_source_dijkstra_numba(
+                _, _, dist, _ = propagate_transforms_multi_source_dijkstra_numba(
                     len(feats),
                     root_indices_numba,
                     edges_numba,
@@ -128,7 +128,7 @@ def suggest_templates(all_images: typing.List[Path], image_count_threshold=2, sa
                     # only recompute if there's another iteration left
                     if len(samples) < samples_per_component:
                         root_indices_numba = List(samples)
-                        _, _, min_dist = propagate_transforms_multi_source_dijkstra_numba(
+                        _, _, min_dist, _ = propagate_transforms_multi_source_dijkstra_numba(
                             len(feats),
                             root_indices_numba,
                             edges_numba,
