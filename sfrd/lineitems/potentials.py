@@ -772,7 +772,7 @@ class ContentRegression:
         if len(y) == 0 or y.all() or not y.any():
             self.constant = float(len(y) > 0 and y.all())
         else:
-            self.model = LogisticRegression(C=C, class_weight="balanced", max_iter=1000).fit(X, y)
+            self.model = LogisticRegression(alpha=1.0 / C, class_weight="balanced", max_iter=1000).fit(X, y)
 
     @classmethod
     def from_training_data(cls, data, C=1.0):
