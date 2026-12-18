@@ -112,9 +112,9 @@ NO_GEOMETRY = {"cx": 0, "cy": 0}
 
 
 def test_unary_uses_landmark_feature():
-    model = fit_unary(_training(), k=3, weights={**NO_GEOMETRY, "landmarks": 1.0},
+    model = fit_unary(_training(), k=3, weights={**NO_GEOMETRY, "written_content": 1.0},
                       label_balance=0)
-    assert model.use_landmarks
+    assert model.use_written_content
     # 95th percentile of the training densities: 0, or 4 landmarks / (0.05 * 0.02) area
     assert model.landmark_scale == pytest.approx(4000.0)
     test = {"image": np.full((200, 200, 3), 255, np.uint8),
@@ -130,7 +130,7 @@ def test_unary_uses_landmark_feature():
     p = model.content.probability(np.array([[0, 0, 0], [0.5, 0, 0], [1, 0, 0]], dtype=float))
     assert p[0] > 0.5 > p[2] and p[0] > p[1] > p[2]
     feats = model._content_feature(np.array([[0, 0, 0], [1, 0, 0]], dtype=float)).ravel()
-    np.testing.assert_allclose(feats, p[[0, 2]] * model.weights["landmarks"])
+    np.testing.assert_allclose(feats, p[[0, 2]] * model.weights["written_content"])
 
 
 def test_unary_landmark_scale_fallback():
@@ -140,24 +140,24 @@ def test_unary_landmark_scale_fallback():
         page["landmarks"] = np.zeros((0, 2))
     b = pages[0]["boxes"][1]
     pages[0]["landmarks"] = np.array([[b["x"] + 0.01, b["y"] + 0.01]])
-    model = fit_unary(pages, weights={"landmarks": 1.0})
+    model = fit_unary(pages, weights={"written_content": 1.0})
     assert model.landmark_scale == pytest.approx(1 / (0.05 * 0.02))
     # no landmark anywhere: scale 1 (all features 0)
     for page in pages:
         page["landmarks"] = np.zeros((0, 2))
-    assert fit_unary(pages, weights={"landmarks": 1.0}).landmark_scale == 1.0
+    assert fit_unary(pages, weights={"written_content": 1.0}).landmark_scale == 1.0
 
 
 def test_unary_landmark_feature_off():
-    weights = {**NO_GEOMETRY, "landmarks": 1.0}
+    weights = {**NO_GEOMETRY, "written_content": 1.0}
     test = {"image": np.full((200, 200, 3), 255, np.uint8), "boxes": [{"x": 0.3, "y": 0.3, "w": 0.05, "h": 0.02}]}
     # training pages without landmarks: off, and test pages need none
     model = fit_unary(_training(landmarks=False), weights=weights)
-    assert not model.use_landmarks
+    assert not model.use_written_content
     model(test)
     # weight 0: off
-    model = fit_unary(_training(), weights={"landmarks": 0})
-    assert not model.use_landmarks
+    model = fit_unary(_training(), weights={"written_content": 0})
+    assert not model.use_written_content
     model(test)
     # used in training, missing on the test page: error rather than counts of 0
     model = fit_unary(_training(), weights=weights)

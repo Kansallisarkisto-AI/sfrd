@@ -152,11 +152,11 @@ def test_unary_content_feature_finds_moved_writing():
     test_page = form_page([moved])
     test = {"image": test_page["image"], "boxes": [as_box(moved)],
             "landmarks": test_page["landmarks"]}
-    without = fit_unary(train, k=3, weights={"landmarks": 0})
+    without = fit_unary(train, k=3, weights={"written_content": 0, "mcp": 0})
     U, labels = without(test)
     assert labels[U[0].argmax()] == BACKGROUND_LABEL
     model = fit_unary(train, k=3)
-    assert model.use_landmarks and model.content.blank is not None
+    assert model.use_written_content and model.content.blank is not None
     U, labels = model(test)
     assert labels[U[0].argmax()] == "field"
     assert model.training_table()["content_model"]["inputs"][1] == "new_ink"

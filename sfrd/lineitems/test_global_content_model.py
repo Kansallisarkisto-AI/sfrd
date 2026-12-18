@@ -27,7 +27,7 @@ def test_training_data_matches_the_per_component_fit():
     # a regression fitted on the component's own rows is the per component one
     np.testing.assert_allclose(ContentRegression(X, y).summary()["coef"], model.content.summary()["coef"])
     assert model.content.summary()["shared"] is False
-    assert content_training_data(pages, weights={"landmarks": 0}) is None
+    assert content_training_data(pages, weights={"written_content": 0}) is None
 
 
 def test_shared_regression_replaces_the_local_fit_but_keeps_the_local_inputs():
@@ -40,7 +40,7 @@ def test_shared_regression_replaces_the_local_fit_but_keeps_the_local_inputs():
     assert model.content.summary()["coef"] == shared.summary()["coef"]
     # inputs still in the frame of b (its own landmark scale and blank form), probabilities from the shared fit
     np.testing.assert_allclose(model.content.train_inputs, local.content.train_inputs)
-    np.testing.assert_allclose(model.train_feats[:, -1] / model.weights["landmarks"],
+    np.testing.assert_allclose(model.train_feats[:, -1] / model.weights["written_content"],
                                shared.probability(local.content.train_inputs))
     assert ContentRegression.from_training_data([None]) is None
 

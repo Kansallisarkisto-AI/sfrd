@@ -570,8 +570,10 @@ def mode_training_pages(pooled, modes, line_fields, standard_fields):
 
 
 def content_weights(options):
-    """k-NN weights of the unary potential (the content feature weight, --landmark_weight)"""
-    return {"landmarks": options.get("landmark_weight", DEFAULT_KNN_WEIGHTS["landmarks"])}
+    """k-NN weights of the unary potential (the content feature weight, --written_content_weight, and the minimum
+    cost path distance weight, --mcp_weight)"""
+    return {"written_content": options.get("written_content_weight", DEFAULT_KNN_WEIGHTS["written_content"]),
+            "mcp": options.get("mcp_weight", DEFAULT_KNN_WEIGHTS["mcp"])}
 
 
 class RootModel:
@@ -1222,13 +1224,13 @@ def run_split(split_file, dataset_dir, meta, records, args):
                        "max_pooled": args.max_pooled, "skip_penalty": args.skip_penalty,
                        "per_field_skip": not args.uniform_skip_penalty,
                        "skip_prior_weight": args.skip_prior_weight,
-                       "landmark_weight": args.landmark_weight, "save_knn": args.save_knn,
+                       "written_content_weight": args.written_content_weight, "mcp_weight": args.mcp_weight, "save_knn": args.save_knn,
                        "standard_presence": not args.chain_standard_skip,
                        "standard_presence_penalty": args.standard_presence_penalty})
     # --content_model global: one logistic regression of the unary content feature per mode and level, fitted on the
     # pooled training sets of every closest template, before the workers that use it are forked
     content_summary = None
-    if args.content_model == "global" and args.landmark_weight > 0:
+    if args.content_model == "global" and args.written_content_weight > 0:
         t_content = time.time()
         regressions = fit_global_content_regressions({value["root"] for value in test_alignment.values()},
                                                      args.processes)
@@ -1299,7 +1301,7 @@ def run_split(split_file, dataset_dir, meta, records, args):
                             "skip_prior_weight": args.skip_prior_weight, "standard_copy": args.standard_copy,
                             "standard_presence": not args.chain_standard_skip,
                             "standard_presence_penalty": args.standard_presence_penalty,
-                            "landmark_weight": args.landmark_weight, "content_model": args.content_model},
+                            "written_content_weight": args.written_content_weight, "mcp_weight": args.mcp_weight, "content_model": args.content_model},
                    "results": results}
         with open(out_dir / f"{split_name}-{args.eval_set}_predictions.json", "w", encoding="utf-8") as f:
             json.dump(payload, f)
@@ -1396,7 +1398,12 @@ def main():
     parser.add_argument("--skip_prior_weight", type=float, default=1.0,
                         help="pseudo-line items with the field that smooth the per field skip penalty towards the "
                              "full --skip_penalty (0 = raw training fractions)")
-    parser.add_argument("--landmark_weight", type=float, default=DEFAULT_KNN_WEIGHTS["landmarks"],
+    parser.add_argument("--mcp_weight", type=float, default=DEFAULT_KNN_WEIGHTS["mcp"],
+                        help="weight of the minimum cost path distance between unit centroids over the blank form "
+                             "(crossing template ink such as ruled lines is expensive), added to the manhattan "
+                             "distance of the k-NN features (0 = off)")
+    parser.add_argument("--written_content_weight", "--landmark_weight", dest="written_content_weight", type=float,
+                        default=DEFAULT_KNN_WEIGHTS["written_content"],
                         help="k-NN weight of the unary content feature: P(not background) of a logistic regression "
                              "per closest template on the landmark density (stable visual features of the root per "
                              "unit area) and the new ink fraction (with the 25th percentile of the training box areas as a prior area "

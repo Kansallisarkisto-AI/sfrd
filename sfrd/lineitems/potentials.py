@@ -25,7 +25,9 @@ from conjugate.models import normal, normal_predictive
 from sklearn.linear_model import LogisticRegression
 from sklearn.neighbors import NearestNeighbors
 
+from scipy.spatial.distance import cdist
 from scipy.stats import gaussian_kde
+from skimage.graph import MCP_Geometric
 
 
 # label of OCR units that belong to no field
@@ -42,8 +44,18 @@ BACKGROUND_LABEL = "background"
 # box plus a prior area, see new_ink_fraction() and ink_prior_area(); handwritten or typed content) and their
 # interaction. In 0..1, with a large weight, so that printed template text and written
 # content are far apart in the k-NN whatever their positions. The feature is only used when every training annotation
-# has "landmarks". The key keeps its old name so that --landmark_weight and saved feature tables still work.
-DEFAULT_KNN_WEIGHTS = {"cx": 1.0, "cy": 1.0, "landmarks": 3.0}
+# has "landmarks". Called written_content (formerly the "landmarks" key and --landmark_weight).
+# mcp: multiplier of the minimum cost path distance (see mcp_cost_image(), mcp_distance_maps()) between the box
+# centroids over the blank form, added to the manhattan distance of the other (weighted) features: crossing template
+# ink (ruled lines, printed text) is expensive, so boxes in different cells of the form are far apart. 0 turns it off.
+DEFAULT_KNN_WEIGHTS = {"cx": 1.0, "cy": 1.0, "written_content": 3.0, "mcp": 1.0}
+
+# minimum cost path distance (see mcp_cost_image()): the blank form is resized to an MCP_GRID x MCP_GRID grid (square,
+# so that a path over white paper costs about the euclidean distance in relative page coordinates, like cx, cy), and
+# a grid cell costs 1 + MCP_INK_COST * (its fraction of template ink) per grid cell travelled. Distances are divided
+# by MCP_GRID (relative to page size).
+MCP_GRID = 256
+MCP_INK_COST = 100.0
 
 # geometry columns of the k-NN features, in order (see UnaryModel._geometry())
 GEOMETRY_FEATURES = ("cx", "cy")
@@ -621,10 +633,54 @@ def ink_prior_area(pooled_training_annotations, percentile=INK_PRIOR_PERCENTILE)
     return float(np.percentile(areas, percentile)) if areas else 0.0
 
 
+def mcp_cost_image(blank, grid=MCP_GRID, ink_cost=MCP_INK_COST):
+    """
+    (grid, grid) float64 cost image of the minimum cost path distance from a blank form (blank_form(): 0 for template
+    ink, 255 elsewhere): inverted to the ink fraction, resized to a square grid (area average, so a thin ruled line
+    is a fraction of a grid cell), 1 + ink_cost * fraction
+    """
+    ink = (255.0 - blank.astype(np.float32)) / 255.0
+    ink = cv2.resize(ink, (grid, grid), interpolation=cv2.INTER_AREA)
+    return 1.0 + ink_cost * np.clip(ink, 0.0, 1.0).astype(np.float64)
+
+
+def mcp_grid_index(points, grid):
+    """(rows, cols) of the grid cells of relative points (n, 2) of x, y"""
+    p = np.clip(np.floor(np.asarray(points, dtype=np.float64).reshape(-1, 2) * grid), 0, grid - 1).astype(np.int64)
+    return p[:, 1], p[:, 0]
+
+
+def mcp_distance_maps(cost, points):
+    """
+    Minimum cost path distances (skimage.graph.MCP_Geometric(cost).find_costs()) from every point (relative x, y),
+    divided by the grid size: (maps, index), maps (n_unique, grid, grid) float32 for the unique grid cells of the
+    points, and index (n,) the map of every point
+    """
+    grid = cost.shape[0]
+    rows, cols = mcp_grid_index(points, grid)
+    cells, index = np.unique(rows * grid + cols, return_inverse=True)
+    mcp = MCP_Geometric(cost)
+    maps = np.empty((len(cells), grid, grid), np.float32)
+    for u, cell in enumerate(cells):
+        costs, _ = mcp.find_costs([(int(cell // grid), int(cell % grid))])
+        maps[u] = costs / grid
+    return maps, index.reshape(-1)
+
+
+def box_centroids(boxes):
+    """(n, 2) relative centroids x, y of box dicts"""
+    return np.array([[b["x"] + b["w"] / 2, b["y"] + b["h"] / 2] for b in boxes], dtype=np.float64).reshape(-1, 2)
+
+
+def uses_mcp_distance(weights=None):
+    """Whether fit_unary() with these weights adds the minimum cost path distance (weights["mcp"] > 0)"""
+    return {**DEFAULT_KNN_WEIGHTS, **(weights or {})}.get("mcp", 0) > 0
+
+
 def uses_content_feature(pooled_training_annotations, weights=None):
     """Whether fit_unary() with these weights uses the content feature (see UnaryModel): every page has landmarks"""
     weights = {**DEFAULT_KNN_WEIGHTS, **(weights or {})}
-    return (weights.get("landmarks", 0) > 0 and len(pooled_training_annotations) > 0 and
+    return (weights.get("written_content", 0) > 0 and len(pooled_training_annotations) > 0 and
             all(ann.get("landmarks") is not None for ann in pooled_training_annotations))
 
 
@@ -636,7 +692,7 @@ def training_blank_form(pooled_training_annotations, weights=None, extra_images=
     single training page and no extra images, the page is its own blank form, and the new ink of its boxes is 0 (see
     blank_form()).
     """
-    if not uses_content_feature(pooled_training_annotations, weights):
+    if not (uses_content_feature(pooled_training_annotations, weights) or uses_mcp_distance(weights)):
         return None
     return blank_form([ann.get("image") for ann in pooled_training_annotations] + list(extra_images or []))
 
@@ -792,22 +848,26 @@ class ContentModel:
 
 
 def unary_potential(test_annotation, pooled_training_annotations, k=3, weights=None, smoothing=0.01,
-                    label_balance=0.0, blank=None, content_regression=None):
+                    label_balance=0.0, blank=None, content_regression=None, mcp_grid=MCP_GRID,
+                    mcp_ink_cost=MCP_INK_COST):
     """
     Calculate unary potential for different possible labels of bounding boxes in test_annotation based on k-NN to the training annotation
 
     k-NN features: the centroid of the box (cx, cy), each multiplied by its weight (weights overrides DEFAULT_KNN_WEIGHTS key by key).
     If every training annotation has "landmarks" (stable visual features of the root template, see
-    landmark_counts()) and weights["landmarks"] > 0, the content probability of the box is one more feature (see
+    landmark_counts()) and weights["written_content"] > 0, the content probability of the box is one more feature (see
     ContentModel): P(not background) of a logistic regression fitted on the training boxes, from the landmark density
     (landmark_density() divided by the LANDMARK_SCALE_PERCENTILE of the training boxes' densities, clipped to 0..1)
     and the new ink fraction against the blank form with a prior area (new_ink_fraction(), ink_prior_area()) and the interaction of the two. The test annotation then needs "landmarks" too, and its image in the frame of the training
-    pages. Set weights={"landmarks": 0} to turn it off.
+    pages. Set weights={"written_content": 0} to turn it off.
     blank: the blank form (training_blank_form()), if already computed; None computes it from the training pages.
     content_regression: a ContentRegression fitted on the training boxes of every template component
                         (ContentRegression.from_training_data() of their content_training_data()), shared instead of
                         the logistic regression fitted on these training pages alone. None (default): fitted on these
                         pages. The inputs are computed in the frame of these pages either way.
+    k-NN distance: the manhattan distance of the weighted features plus weights["mcp"] times the minimum cost path
+    distance between the box centroids over the blank form (mcp_cost_image(blank, mcp_grid, mcp_ink_cost),
+    mcp_distance_maps()), if weights["mcp"] > 0 and there is a blank form.
     label_balance: optional inverse class size weighting of the neighbour votes (see class_balance_weights()).
                    0 (default) is plain inverse distance k-NN. With label_balance > 0 every neighbour's vote is also
                    multiplied by (size of its label) ** -label_balance, so that the dominant BACKGROUND_LABEL (and
@@ -816,8 +876,8 @@ def unary_potential(test_annotation, pooled_training_annotations, k=3, weights=N
     Returns: (U, labels) where U[p, a] is the log probability of box p having label labels[a], shape (n_boxes, n_labels)
     """
     return fit_unary(pooled_training_annotations, k=k, weights=weights, smoothing=smoothing,
-                     label_balance=label_balance, blank=blank,
-                     content_regression=content_regression)(test_annotation)
+                     label_balance=label_balance, blank=blank, content_regression=content_regression,
+                     mcp_grid=mcp_grid, mcp_ink_cost=mcp_ink_cost)(test_annotation)
 
 
 def fit_unary(pooled_training_annotations, **kwargs):
@@ -833,7 +893,7 @@ class UnaryModel:
     """Fitted unary potential, see fit_unary()"""
 
     def __init__(self, pooled_training_annotations, k=3, weights=None, smoothing=0.01, label_balance=0.0,
-                 blank=None, content_regression=None):
+                 blank=None, content_regression=None, mcp_grid=MCP_GRID, mcp_ink_cost=MCP_INK_COST):
         if label_balance < 0:
             raise ValueError(f"label_balance must be >= 0, got {label_balance}")
         unknown = set(weights or {}) - set(DEFAULT_KNN_WEIGHTS)
@@ -853,7 +913,8 @@ class UnaryModel:
         self.train_boxes = [{"key": ann.get("key"), "label": box["label"], "text": box.get("text", ""),
                              "x": float(box["x"]), "y": float(box["y"]), "w": float(box["w"]), "h": float(box["h"])}
                             for ann in pooled_training_annotations for box in ann["boxes"]]
-        self.use_landmarks, self.content = False, None
+        self.use_written_content, self.content = False, None
+        self.use_mcp, self.mcp_maps, self.mcp_index, self.mcp_grid = False, None, None, mcp_grid
         if not train:
             self.nn = None
             self.train_feats = np.zeros((0, len(GEOMETRY_FEATURES)))
@@ -868,20 +929,26 @@ class UnaryModel:
         # box areas added to every box's area) and their interaction gives P(not background),
         # the k-NN feature (see ContentModel). With content_regression (a ContentRegression fitted on the training boxes
         # of every template component) that regression is used instead of fitting one on these pages
-        self.use_landmarks = uses_content_feature(pooled_training_annotations, weights)
-        if self.use_landmarks:
+        self.use_written_content = uses_content_feature(pooled_training_annotations, weights)
+        if blank is None and (self.use_written_content or uses_mcp_distance(weights)):
+            blank = training_blank_form(pooled_training_annotations, weights)
+        if self.use_written_content:
             self.landmark_scale = landmark_scale(pooled_training_annotations)
-            if blank is None:
-                blank = training_blank_form(pooled_training_annotations, weights)
             self.ink_prior_area = ink_prior_area(pooled_training_annotations)
             self.content = ContentModel(pooled_training_annotations, self.landmark_scale, blank,
                                         regression=content_regression, prior_area=self.ink_prior_area)
-            train_landmarks = self._content_feature(self.content.train_inputs)
+            train_written = self._content_feature(self.content.train_inputs)
         else:
-            train_landmarks = np.zeros((len(train), 0))
+            train_written = np.zeros((len(train), 0))
 
-        train_feats = np.hstack([self._geometry(train), train_landmarks])
+        train_feats = np.hstack([self._geometry(train), train_written])
         self.train_feats = train_feats
+
+        # minimum cost path distance over the blank form: one distance map per (grid cell of a) training box centroid
+        self.use_mcp = uses_mcp_distance(weights) and blank is not None
+        if self.use_mcp:
+            self.mcp_cost = mcp_cost_image(blank, mcp_grid, mcp_ink_cost)
+            self.mcp_maps, self.mcp_index = mcp_distance_maps(self.mcp_cost, box_centroids([b for _, b in train]))
 
         # k-NN vote: every neighbour votes for its label with its inverse distance, times the class weight of its
         # label. The vote is done here rather than in KNeighborsClassifier so that each weight is tied to its
@@ -889,7 +956,23 @@ class UnaryModel:
         label_index = {label: a for a, label in enumerate(labels)}
         self.train_label_index = np.array([label_index[label] for label in train_labels])
         self.train_weight = class_balance_weights(train_labels, labels, label_balance)[self.train_label_index]
-        self.nn = NearestNeighbors(n_neighbors=min(k, len(train)), metric="manhattan").fit(train_feats)
+        self.nn = NearestNeighbors(n_neighbors=min(k, len(train)), metric="precomputed").fit(
+            self._distances(train_feats, [b for _, b in train]))
+
+    def _mcp_distances(self, boxes):
+        """(n_boxes, n_train) minimum cost path distances from the box centroids to the training box centroids"""
+        rows, cols = mcp_grid_index(box_centroids(boxes), self.mcp_grid)
+        return self.mcp_maps[:, rows, cols][self.mcp_index].T.astype(np.float64)
+
+    def _distances(self, feats, boxes):
+        """
+        (n_boxes, n_train) k-NN distances: manhattan distance of the weighted features plus weights["mcp"] times the
+        minimum cost path distance of the centroids (if used)
+        """
+        D = cdist(feats, self.train_feats, metric="cityblock")
+        if self.use_mcp:
+            D += self.weights["mcp"] * self._mcp_distances(boxes)
+        return D
 
     def _geometry(self, boxes):
         w = self.weights
@@ -897,29 +980,29 @@ class UnaryModel:
                          for _, box in boxes]).reshape(-1, len(GEOMETRY_FEATURES))
 
     def _content_feature(self, inputs):
-        """(n, 1) weighted content feature: P(not background) of ContentModel inputs, times weights["landmarks"]"""
-        return (self.content.probability(inputs) * self.weights["landmarks"])[:, None]
+        """(n, 1) weighted content feature: P(not background) of ContentModel inputs, times weights["written_content"]"""
+        return (self.content.probability(inputs) * self.weights["written_content"])[:, None]
 
     def content_probability(self, annotation):
         """P(not background) of the boxes of an annotation (ContentModel), None if the feature is not used"""
-        if not self.use_landmarks:
+        if not self.use_written_content:
             return None
         return self.content.probability(self.content.inputs(annotation))
 
     def feature_names(self):
         """Names of the k-NN feature columns (of the matrices of explain() and train_feats)"""
         names = list(GEOMETRY_FEATURES)
-        return names + (["landmarks"] if self.use_landmarks else [])
+        return names + (["written_content"] if self.use_written_content else [])
 
     def feature_scales(self):
         """
         Multiplier of every k-NN feature column: column = raw feature * scale, so raw = column / scale. Geometry: its
-        weight. Landmarks: weights["landmarks"] (the raw feature is the content probability of ContentModel, 0..1).
+        weight. Written content: weights["written_content"] (the raw feature is the content probability of ContentModel, 0..1).
         """
         w = self.weights
         scales = [w[name] for name in GEOMETRY_FEATURES]
-        if self.use_landmarks:
-            scales.append(w["landmarks"])
+        if self.use_written_content:
+            scales.append(w["written_content"])
         return np.array(scales, dtype=np.float64)
 
     def training_table(self):
@@ -929,6 +1012,8 @@ class UnaryModel:
                 "weights": dict(self.weights), "boxes": self.train_boxes, "features": self.train_feats,
                 "landmark_scale": getattr(self, "landmark_scale", None),
                 "ink_prior_area": getattr(self, "ink_prior_area", None),
+                "mcp": {"used": self.use_mcp, "grid": self.mcp_grid,
+                        "n_maps": 0 if self.mcp_maps is None else len(self.mcp_maps)},
                 "content_model": self.content.summary() if self.content is not None else None}
 
     def __call__(self, test_annotation):
@@ -942,7 +1027,7 @@ class UnaryModel:
           "features": (n_boxes, n_features) weighted k-NN features of the test boxes (see feature_names(),
                       feature_scales())
           "neighbours": (n_boxes, n_neighbours) indices of the nearest training boxes (rows of train_feats and
-                        train_boxes), sorted by distance, "distances": their manhattan distances, "votes": their votes
+                        train_boxes), sorted by distance, "distances": their distances (manhattan + mcp term), "votes": their votes
                         (inverse distance times class weight, before normalization)
         """
         labels = self.labels
@@ -955,13 +1040,15 @@ class UnaryModel:
                     "votes": np.zeros((0, n_nb))}
         if self.nn is None:
             raise ValueError("no training boxes")
-        if self.use_landmarks:
-            test_landmarks = self._content_feature(self.content.inputs(test_annotation))
+        if self.use_written_content:
+            test_written = self._content_feature(self.content.inputs(test_annotation))
         else:
-            test_landmarks = np.zeros((len(test), 0))
-        test_feats = np.hstack([self._geometry(test), test_landmarks])
+            test_written = np.zeros((len(test), 0))
+        test_feats = np.hstack([self._geometry(test), test_written])
 
-        dist, neighbours = self.nn.kneighbors(test_feats)  # shape (n_test, n_neighbours), sorted by distance
+        test_boxes = [box for _, box in test]
+        # shape (n_test, n_neighbours), sorted by distance
+        dist, neighbours = self.nn.kneighbors(self._distances(test_feats, test_boxes))
 
         # inverse distance as in KNeighborsClassifier(weights="distance"): if a query has zero distance neighbours
         # (exact matches), only they vote, with equal weight
