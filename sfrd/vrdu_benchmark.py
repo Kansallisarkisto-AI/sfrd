@@ -1399,7 +1399,8 @@ def main():
     parser.add_argument("--landmark_weight", type=float, default=DEFAULT_KNN_WEIGHTS["landmarks"],
                         help="k-NN weight of the unary content feature: P(not background) of a logistic regression "
                              "per closest template on the landmark density (stable visual features of the root per "
-                             "unit area) and the new ink pixel count against the blank form of the pooled training pages "
+                             "unit area) and the new ink fraction (with the 25th percentile of the training box areas as a prior area "
+                             "added to every box) against the blank form of the pooled training pages "
                              "(and their interaction; the density alone with a single pooled page), 0..1 (0 = off). "
                              "See --content_model for which training boxes the regression is fitted on")
     parser.add_argument("--content_model", choices=CONTENT_MODEL_SCOPES, default="global",

@@ -38,8 +38,9 @@ BACKGROUND_LABEL = "background"
 # landmarks: the content probability of the box, P(not background) of a logistic regression fitted on the training boxes
 # of the template component (see ContentModel): from the landmark density (stable visual features, i.e. alignment
 # landmarks, inside the box per box area, see landmark_density(); many landmarks mean printed template content) and the
-# new ink count (number of dark pixels of the box that the blank form of the component does not explain, see
-# new_ink_count(); handwritten or typed content) and their interaction. In 0..1, with a large weight, so that printed template text and written
+# new ink fraction (dark pixels of the box that the blank form of the component does not explain, per pixel of the
+# box plus a prior area, see new_ink_fraction() and ink_prior_area(); handwritten or typed content) and their
+# interaction. In 0..1, with a large weight, so that printed template text and written
 # content are far apart in the k-NN whatever their positions. The feature is only used when every training annotation
 # has "landmarks". The key keeps its old name so that --landmark_weight and saved feature tables still work.
 DEFAULT_KNN_WEIGHTS = {"cx": 1.0, "cy": 1.0, "landmarks": 1.0}
@@ -67,6 +68,11 @@ INK_THRESHOLD_RANGE = (32, 200)
 BLANK_INK_FRACTION = 0.5
 BLANK_GROW = 5
 BLANK_MAX_PAGES = 64
+
+# prior area of the new ink fraction (see ink_prior_area(), new_ink_fraction()): this percentile of the areas of the
+# training boxes of the template component is added to the area of every box, so that a few new ink pixels in a tiny
+# box (stray pixels of noise or misalignment) do not make a large fraction
+INK_PRIOR_PERCENTILE = 25
 
 # max number of (box, candidate point) pairs held in memory at once by count_points_in_boxes()
 _MAX_CANDIDATES = 1 << 22
@@ -584,14 +590,17 @@ def new_ink_count(image, boxes, blank, threshold=INK_THRESHOLD):
     Number of new ink pixels inside each box (not divided by the box's size): ink (ink_mask(): the image's own
     threshold) that the blank form does not explain (blank_form() is not template ink there). 0 for printed template
     text, and the number of written pixels for written content. Boxes as in new_ink_fraction(), counted in pixels of
-    the blank form. Returns (n_boxes,) float64 >= 0. Input of the content logistic regression (content_inputs()).
+    the blank form. Returns (n_boxes,) float64 >= 0.
     """
     return _new_ink_sums(image, boxes, blank, threshold)[0]
 
 
-def new_ink_fraction(image, boxes, blank, threshold=INK_THRESHOLD):
+def new_ink_fraction(image, boxes, blank, threshold=INK_THRESHOLD, prior_area=0.0):
     """
-    Number of new ink pixels inside each box divided by the number of pixels of the box: ink (ink_mask(): the
+    Number of new ink pixels inside each box divided by the number of pixels of the box plus prior_area (relative to
+    the page area, see ink_prior_area(); 0 = the plain fraction): a box much larger than the prior gets about its ink
+    coverage, a box much smaller about its new ink pixels per prior area, so a few stray new pixels in a tiny box
+    stay small. Ink (ink_mask(): the
     image's own threshold) that the blank form does not explain (blank_form() is not template ink there). About 0
     for printed template text, and the ink coverage of the box for written content (a box that is filled with
     writing gets more than one with a stray new pixel, which a fraction of the box's ink would score 1). Boxes are
@@ -599,7 +608,17 @@ def new_ink_fraction(image, boxes, blank, threshold=INK_THRESHOLD):
     the image); the image is resized to the blank form if needed. Returns (n_boxes,) float64 in 0..1.
     """
     count, area = _new_ink_sums(image, boxes, blank, threshold)
-    return count / area
+    H, W = blank.shape[:2]
+    return count / (area + prior_area * H * W)
+
+
+def ink_prior_area(pooled_training_annotations, percentile=INK_PRIOR_PERCENTILE):
+    """
+    Prior area of new_ink_fraction() for a template component: the percentile of the areas (w * h, relative to the
+    page area) of its training boxes, 0 if it has none
+    """
+    areas = [float(box["w"]) * float(box["h"]) for ann in pooled_training_annotations for box in ann["boxes"]]
+    return float(np.percentile(areas, percentile)) if areas else 0.0
 
 
 def uses_content_feature(pooled_training_annotations, weights=None):
@@ -638,18 +657,19 @@ def landmark_scale(pooled_training_annotations):
 CONTENT_FEATURE_NAMES = ["density", "new_ink", "density_x_new_ink"]
 
 
-def content_inputs(annotation, landmark_scale, blank):
+def content_inputs(annotation, landmark_scale, blank, prior_area=0.0):
     """
     (n_boxes, 3) inputs of the content logistic regression of the boxes of an annotation (needs "landmarks"), in the
     frame of one template component: [d, i, d * i] with d = landmark density / landmark_scale clipped to 0..1 and
-    i = new ink pixel count against the blank form of the component (new_ink_count(), see ContentModel)
+    i = new ink fraction against the blank form of the component, with the prior area of the component
+    (new_ink_fraction(), ink_prior_area(), see ContentModel)
     """
     density = landmark_density(annotation)
     if density is None:
         raise ValueError("the unary model uses landmark counts (the training pages have \"landmarks\"), "
                          "but the test annotation has no \"landmarks\"")
     d = np.minimum(density / landmark_scale, 1.0)
-    i = new_ink_count(annotation["image"], annotation["boxes"], blank)
+    i = new_ink_fraction(annotation["image"], annotation["boxes"], blank, prior_area=prior_area)
     return np.stack([d, i, d * i], axis=1)
 
 
@@ -662,7 +682,8 @@ def content_labels(pooled_training_annotations):
 def content_training_data(pooled_training_annotations, weights=None, blank=None):
     """
     (X, y) training rows of the content logistic regression of one template component (content_inputs() of its
-    training boxes in its own frame, with its own landmark scale and blank form, and content_labels()), for fitting
+    training boxes in its own frame, with its own landmark scale, blank form and ink prior area, and
+    content_labels()), for fitting
     one ContentRegression on several components (see UnaryModel(content_regression=...)). None if fit_unary() with
     these weights does not use the content feature on these pages (see uses_content_feature()).
     blank: the blank form (training_blank_form()), if already computed.
@@ -672,7 +693,8 @@ def content_training_data(pooled_training_annotations, weights=None, blank=None)
     scale = landmark_scale(pooled_training_annotations)
     if blank is None:
         blank = training_blank_form(pooled_training_annotations, weights)
-    X = np.vstack([content_inputs(ann, scale, blank) for ann in pooled_training_annotations])
+    prior = ink_prior_area(pooled_training_annotations)
+    X = np.vstack([content_inputs(ann, scale, blank, prior) for ann in pooled_training_annotations])
     return X, content_labels(pooled_training_annotations)
 
 
@@ -727,9 +749,10 @@ class ContentModel:
     P(not background) of OCR boxes in the frame of one template component, a logistic regression (ContentRegression)
     fitted on the training boxes (background vs any field). Inputs, see inputs():
       d = landmark density / landmark_scale clipped to 0..1 (printed template content has many landmarks)
-      i = number of new ink pixels against the blank form in the box (written content is new ink)
+      i = new ink pixels against the blank form per (pixel of the box + prior_area) (written content is new ink)
     and features [d, i, d * i]. blank: the blank form (training_blank_form(), which can add unlabeled pages of the
-    template); None makes it from the training page images. With a single training page and no other pages, the page
+    template); None makes it from the training page images. prior_area: the prior area of new_ink_fraction() (relative
+    to the page area); None (default) is ink_prior_area() of the training pages. With a single training page and no other pages, the page
     is its own blank form: i is 0 on every training box, so the fit gives i (and d * i) no weight.
     class_weight="balanced", so that the few field boxes are not swamped by the background boxes. If the training
     boxes have a single class, the probability is a constant (1 if they are all fields, else 0).
@@ -739,8 +762,10 @@ class ContentModel:
     component alone.
     """
 
-    def __init__(self, pooled_training_annotations, landmark_scale, blank=None, C=1.0, regression=None):
+    def __init__(self, pooled_training_annotations, landmark_scale, blank=None, C=1.0, regression=None,
+                 prior_area=None):
         self.landmark_scale = landmark_scale
+        self.prior_area = ink_prior_area(pooled_training_annotations) if prior_area is None else prior_area
         if blank is None:
             blank = blank_form([ann["image"] for ann in pooled_training_annotations])
         self.blank = blank
@@ -754,7 +779,7 @@ class ContentModel:
 
     def inputs(self, annotation):
         """(n_boxes, n_inputs) logistic regression inputs of the boxes of an annotation (needs "landmarks")"""
-        return content_inputs(annotation, self.landmark_scale, self.blank)
+        return content_inputs(annotation, self.landmark_scale, self.blank, self.prior_area)
 
     def probability(self, X):
         """P(not background) of rows of inputs()"""
@@ -776,7 +801,7 @@ def unary_potential(test_annotation, pooled_training_annotations, k=3, weights=N
     landmark_counts()) and weights["landmarks"] > 0, the content probability of the box is one more feature (see
     ContentModel): P(not background) of a logistic regression fitted on the training boxes, from the landmark density
     (landmark_density() divided by the LANDMARK_SCALE_PERCENTILE of the training boxes' densities, clipped to 0..1)
-    and the new ink pixel count against the blank form (new_ink_count()) and the interaction of the two. The test annotation then needs "landmarks" too, and its image in the frame of the training
+    and the new ink fraction against the blank form with a prior area (new_ink_fraction(), ink_prior_area()) and the interaction of the two. The test annotation then needs "landmarks" too, and its image in the frame of the training
     pages. Set weights={"landmarks": 0} to turn it off.
     blank: the blank form (training_blank_form()), if already computed; None computes it from the training pages.
     content_regression: a ContentRegression fitted on the training boxes of every template component
@@ -839,7 +864,8 @@ class UnaryModel:
         # have them too). Densities (landmarks per box area) are scaled so that the LANDMARK_SCALE_PERCENTILE of the
         # training boxes' densities is 1, then clipped to 0..1. If that percentile is 0 (most training boxes have no
         # landmark), the largest training density is 1 instead. A logistic regression of background vs field on the
-        # scaled density, the new ink pixel count against the blank form and their interaction gives P(not background),
+        # scaled density, the new ink fraction against the blank form (with the INK_PRIOR_PERCENTILE of the training
+        # box areas added to every box's area) and their interaction gives P(not background),
         # the k-NN feature (see ContentModel). With content_regression (a ContentRegression fitted on the training boxes
         # of every template component) that regression is used instead of fitting one on these pages
         self.use_landmarks = uses_content_feature(pooled_training_annotations, weights)
@@ -847,8 +873,9 @@ class UnaryModel:
             self.landmark_scale = landmark_scale(pooled_training_annotations)
             if blank is None:
                 blank = training_blank_form(pooled_training_annotations, weights)
+            self.ink_prior_area = ink_prior_area(pooled_training_annotations)
             self.content = ContentModel(pooled_training_annotations, self.landmark_scale, blank,
-                                        regression=content_regression)
+                                        regression=content_regression, prior_area=self.ink_prior_area)
             train_landmarks = self._content_feature(self.content.train_inputs)
         else:
             train_landmarks = np.zeros((len(train), 0))
@@ -901,6 +928,7 @@ class UnaryModel:
                 "labels": list(self.labels), "k": self.k,
                 "weights": dict(self.weights), "boxes": self.train_boxes, "features": self.train_feats,
                 "landmark_scale": getattr(self, "landmark_scale", None),
+                "ink_prior_area": getattr(self, "ink_prior_area", None),
                 "content_model": self.content.summary() if self.content is not None else None}
 
     def __call__(self, test_annotation):
