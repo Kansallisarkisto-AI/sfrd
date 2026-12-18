@@ -98,7 +98,10 @@
 # objective of fit_model() being unary_weight * U + sum over chosen edges of (pairwise_weight * P - skip cost) - start
 # and end costs - presence penalties of the missing presence fields.
 # The training table's "content_model" has the logistic regression of the unary content feature (the "landmarks"
-# column, P(not background) times its weight): {"inputs", "coef", "intercept", "constant"}.
+# column, P(not background) times its weight): {"inputs", "coef", "intercept", "constant", "n_train", "n_fields",
+# "shared"}. With --content_model global (default) it is fitted once per mode and level on the pooled training boxes of
+# every closest template ("shared": true, the same coefficients in every training table of the mode; also in the
+# diagnostics as "global_content_models"); with --content_model template on the closest template's own pooled pages.
 # The token level k-NN that decides the gluing of sub-tokens is not saved.
 
 import argparse
@@ -118,13 +121,18 @@ import cv2
 import numpy as np
 
 from .annotations_vrdu import line_item_fields_from_meta, ocr_boxes, record_to_pages
-from .lineitems.inference import PreparedTraining, label_page_prepared
+from .lineitems.inference import PreparedTraining, label_page_prepared, prepared_content_training_data
 from .lineitems.optimization import (chain_penalties, fields_after, fields_before, fit_model,
                                      skip_penalty_per_field, skipped_fields)
 from .lineitems.postprocessing import drop_small_line_items
-from .lineitems.potentials import BACKGROUND_LABEL, BLANK_MAX_PAGES, DEFAULT_KNN_WEIGHTS, min_line_item_fields
+from .lineitems.potentials import (BACKGROUND_LABEL, BLANK_MAX_PAGES, DEFAULT_KNN_WEIGHTS, ContentRegression,
+                                   min_line_item_fields, training_blank_form)
 
 MODES = ("standard", "standarditem")
+# --content_model: "global" fits the logistic regression of the unary content feature once per mode and level (token,
+# unit) on the training boxes of every closest template's pooled training set (each in its own root frame, with its own
+# landmark scale and blank form) and every closest template uses it; "template" fits one per closest template
+CONTENT_MODEL_SCOPES = ("global", "template")
 
 
 # ----------------------------------------------------------------------------------------------------------------
@@ -537,6 +545,35 @@ def with_standard_item(page, standard_fields, alias_field):
     return {**page, "boxes": new_boxes, "line_items": line_items + [item]}
 
 
+def pooled_training(training, options):
+    """
+    The pooled training pages of a closest template: only the first max_pooled templates are pooled (training is
+    ordered from most to least inliers, the closest template first) for the line items of every mode and the
+    standarditem standard fields
+    """
+    max_pooled = options.get("max_pooled")
+    return training[:max_pooled] if max_pooled else training
+
+
+def mode_training_pages(pooled, modes, line_fields, standard_fields):
+    """
+    ({mode: training pages of its PreparedTraining}, {standard field label or alias: field}) of the pooled training
+    pages of a closest template: the standard mode trains the line items without the standard field labels, the
+    standarditem mode with the standard fields of every page as one line item (with_standard_item())
+    """
+    pages, alias_field = {}, {}
+    if "standard" in modes:
+        pages["standard"] = [_relabel(page, line_fields) for page in pooled]
+    if "standarditem" in modes:
+        pages["standarditem"] = [with_standard_item(page, standard_fields, alias_field) for page in pooled]
+    return pages, alias_field
+
+
+def content_weights(options):
+    """k-NN weights of the unary potential (the content feature weight, --landmark_weight)"""
+    return {"landmarks": options.get("landmark_weight", DEFAULT_KNN_WEIGHTS["landmarks"])}
+
+
 class RootModel:
     """
     Everything the predictions of the test pages of one closest template need from its pooled training set, built
@@ -548,40 +585,45 @@ class RootModel:
         """
         blank_images: unlabeled page images in the root frame (the test pages aligned to the root), added to the blank
         form of the unary content feature (see Annotator.root_model())
+        options["content_regressions"]: {mode: {"token" | "unit": ContentRegression}} logistic regressions of the
+        unary content feature fitted on every closest template (--content_model global, see
+        fit_global_content_regressions()), used instead of fitting them on this template's pooled pages. Missing or
+        None: fitted on this template's pooled pages (--content_model template).
         """
         self.root_shape = training[0]["image"].shape
         self.template_boxes = template_boxes([{"standard_boxes": page["standard_boxes"]} for page in training])
-        # Only the first max_pooled templates are pooled (training is ordered from most to least inliers, the closest
-        # template first) for the line items of every mode and the standarditem standard fields.
         # The standard mode template boxes still come from the first page of the whole pool that has the field.
-        max_pooled = options.get("max_pooled")
-        pooled = training[:max_pooled] if max_pooled else training
+        pooled = pooled_training(training, options)
         # smallest number of fields of a real training line item, for dropping small fitted line items in the
         # standarditem mode (the standard field line items are not counted)
         self.line_min_fields = min_line_item_fields(pooled)
         prepared_kwargs = {"skip_penalty": options["skip_penalty"],
                            "per_field_skip": options["per_field_skip"],
                            "skip_prior_weight": options["skip_prior_weight"],
-                           "weights": {"landmarks": options.get("landmark_weight", DEFAULT_KNN_WEIGHTS["landmarks"])},
+                           "weights": content_weights(options),
                            "blank_images": blank_images}
+        regressions = options.get("content_regressions") or {}
+        pages, alias_field = mode_training_pages(pooled, modes, line_fields, standard_fields)
         self.prepared = {}
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
             if "standard" in modes:
                 # line items trained without the standard field labels
-                self.prepared["standard"] = PreparedTraining([_relabel(page, line_fields) for page in pooled],
-                                                             glue=options["glue"], **prepared_kwargs)
+                self.prepared["standard"] = PreparedTraining(pages["standard"], glue=options["glue"],
+                                                             content_regressions=regressions.get("standard"),
+                                                             **prepared_kwargs)
             if "standarditem" in modes:
-                self.alias_field = {}  # standard field label or alias -> field
-                pages = [with_standard_item(page, standard_fields, self.alias_field) for page in pooled]
+                self.alias_field = alias_field  # standard field label or alias -> field
                 # the standard fields (and their aliases) are expected once per page: each one is charged for being
                 # missing whether or not a standard field line item is found (fit_model(presence_penalty=...)),
                 # instead of by the chain of the standard field line item, which costs nothing when it is not there
                 presence = set(self.alias_field) if options.get("standard_presence", True) else None
                 # at most one standard field line item per page (fit_model(single_item_labels=...))
                 self.prepared["standarditem"] = PreparedTraining(
-                    pages, glue=options["glue"], presence_labels=presence, single_item_labels=set(self.alias_field),
-                    presence_penalty=options.get("standard_presence_penalty"), **prepared_kwargs)
+                    pages["standarditem"], glue=options["glue"], presence_labels=presence,
+                    single_item_labels=set(self.alias_field),
+                    presence_penalty=options.get("standard_presence_penalty"),
+                    content_regressions=regressions.get("standarditem"), **prepared_kwargs)
 
 
 class Annotator:
@@ -698,15 +740,37 @@ class Annotator:
             return self._root_models[root]
         while len(self._root_models) >= self.root_cache_size:
             self._root_models.popitem(last=False)
-        training = self.training_set(root)
-        max_pooled = options.get("max_pooled")
-        n_pooled = len(training[:max_pooled] if max_pooled else training)
-        # the blank form votes over the pooled training pages and the test pages of the root
-        blank_images = self.blank_test_images(root, training[0]["image"].shape, max(0, BLANK_MAX_PAGES - n_pooled))
+        training, blank_images = self._training_and_blank_images(root, options)
         model = RootModel(training, modes, set(self.line_fields), self.standard_fields, options,
                           blank_images=blank_images)
         self._root_models[root] = model
         return model
+
+    def _training_and_blank_images(self, root, options):
+        """training_set() of a root and the test page images that its blank form adds to the pooled training pages"""
+        training = self.training_set(root)
+        n_pooled = len(pooled_training(training, options))
+        # the blank form votes over the pooled training pages and the test pages of the root
+        blank_images = self.blank_test_images(root, training[0]["image"].shape, max(0, BLANK_MAX_PAGES - n_pooled))
+        return training, blank_images
+
+    def content_training_data(self, root, modes, options):
+        """
+        {mode: {"token" | "unit": (X, y) or None}} training rows of the logistic regressions of the unary content
+        feature that RootModel(root) would fit on its pooled training pages (prepared_content_training_data(), in the
+        root frame with the root's landmark scale and blank form), for fit_global_content_regressions()
+        """
+        training, blank_images = self._training_and_blank_images(root, options)
+        pooled = pooled_training(training, options)
+        pages, _ = mode_training_pages(pooled, modes, set(self.line_fields), self.standard_fields)
+        weights = content_weights(options)
+        # the relabeled pages of every mode have the same images, so they share the blank form
+        blank = training_blank_form(pooled, weights, extra_images=blank_images)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            return {mode: prepared_content_training_data(mode_pages, glue=options["glue"], weights=weights,
+                                                         blank=blank)
+                    for mode, mode_pages in pages.items()}
 
     def blank_test_images(self, root, root_shape, max_pages=BLANK_MAX_PAGES - 1):
         """
@@ -941,6 +1005,40 @@ def knn_training_record(prepared):
             "features": np.asarray(table["features"], np.float32), "pairwise": pairwise}
 
 
+def _content_training_data_of_root(root):
+    """Annotator.content_training_data() of a closest template, in a worker"""
+    return root, _W["annotator"].content_training_data(root, _W["modes"], _W["options"])
+
+
+def fit_global_content_regressions(roots, processes=1):
+    """
+    --content_model global: the logistic regressions of the unary content feature fitted on the training boxes of the
+    pooled training sets of every closest template in roots together (each in its own root frame, with its own
+    landmark scale and blank form), one per mode and level ("token" for gluing, "unit"), from the annotator, modes and
+    options in _W. Returns {mode: {level: ContentRegression}} for RootModel (options["content_regressions"]); a level
+    without data (content feature off) is left out, and its closest templates fit their own regression.
+    """
+    roots = sorted(roots)
+    data = {}
+    if processes > 1 and len(roots) > 1:
+        with mp.get_context("fork").Pool(processes, initializer=_init_predict_worker) as pool:
+            results = list(pool.imap_unordered(_content_training_data_of_root, roots))
+    else:
+        _init_predict_worker()
+        results = [_content_training_data_of_root(root) for root in roots]
+    for _, by_mode in sorted(results, key=lambda result: result[0]):  # deterministic stacking order
+        for mode, by_level in by_mode.items():
+            for level, rows in by_level.items():
+                data.setdefault(mode, {}).setdefault(level, []).append(rows)
+    regressions = {}
+    for mode, by_level in data.items():
+        for level, rows in by_level.items():
+            regression = ContentRegression.from_training_data(rows)
+            if regression is not None:
+                regressions.setdefault(mode, {})[level] = regression
+    return regressions
+
+
 def _predict_page(key):
     """Predictions of every mode for one aligned test page"""
     ann, alignment, modes, options = _W["annotator"], _W["test_alignment"][key], _W["modes"], _W["options"]
@@ -1127,6 +1225,18 @@ def run_split(split_file, dataset_dir, meta, records, args):
                        "landmark_weight": args.landmark_weight, "save_knn": args.save_knn,
                        "standard_presence": not args.chain_standard_skip,
                        "standard_presence_penalty": args.standard_presence_penalty})
+    # --content_model global: one logistic regression of the unary content feature per mode and level, fitted on the
+    # pooled training sets of every closest template, before the workers that use it are forked
+    content_summary = None
+    if args.content_model == "global" and args.landmark_weight > 0:
+        t_content = time.time()
+        regressions = fit_global_content_regressions({value["root"] for value in test_alignment.values()},
+                                                     args.processes)
+        _W["options"]["content_regressions"] = regressions
+        content_summary = {mode: {level: regression.summary() for level, regression in by_level.items()}
+                           for mode, by_level in regressions.items()}
+        print(f"  global content models fitted in {time.time() - t_content:.1f} s: "
+              f"{json.dumps(content_summary)}", flush=True)
     # pages of one closest template go to a worker together, so that its RootModel is built once per worker
     chunks = prediction_chunks(test_alignment, args.processes)
     predictions = {}
@@ -1169,6 +1279,7 @@ def run_split(split_file, dataset_dir, meta, records, args):
                        not any((f, p["page_id"]) in test_alignment for p in records[f]["ocr"]["pages"])
                        for f in test_files),
                    "seconds_alignment": round(t_align, 1),
+                   "content_model": args.content_model, "global_content_models": content_summary,
                    "seconds_prediction_per_page": round(float(np.mean([p["seconds"] for p in predictions.values()])), 2)
                    if predictions else None}
     standard_fields = standard_field_names(meta)
@@ -1188,7 +1299,7 @@ def run_split(split_file, dataset_dir, meta, records, args):
                             "skip_prior_weight": args.skip_prior_weight, "standard_copy": args.standard_copy,
                             "standard_presence": not args.chain_standard_skip,
                             "standard_presence_penalty": args.standard_presence_penalty,
-                            "landmark_weight": args.landmark_weight},
+                            "landmark_weight": args.landmark_weight, "content_model": args.content_model},
                    "results": results}
         with open(out_dir / f"{split_name}-{args.eval_set}_predictions.json", "w", encoding="utf-8") as f:
             json.dump(payload, f)
@@ -1289,7 +1400,14 @@ def main():
                         help="k-NN weight of the unary content feature: P(not background) of a logistic regression "
                              "per closest template on the landmark density (stable visual features of the root per "
                              "unit area) and the new ink fraction against the blank form of the pooled training pages "
-                             "(and their interaction; the density alone with a single pooled page), 0..1 (0 = off)")
+                             "(and their interaction; the density alone with a single pooled page), 0..1 (0 = off). "
+                             "See --content_model for which training boxes the regression is fitted on")
+    parser.add_argument("--content_model", choices=CONTENT_MODEL_SCOPES, default="global",
+                        help="unary content feature: fit its logistic regression once on the pooled training boxes of "
+                             "every closest template together (global, the default; the inputs are still computed "
+                             "per closest template, in its root frame with its landmark scale and blank form) and use "
+                             "it for every closest template, or fit one per closest template on its own pooled "
+                             "training pages (template, the previous behaviour)")
     parser.add_argument("--chain_standard_skip", action="store_true",
                         help="standarditem mode: charge missing standard fields through the chain of the standard "
                              "field line item, as for real line items (the previous behaviour: no cost when no "

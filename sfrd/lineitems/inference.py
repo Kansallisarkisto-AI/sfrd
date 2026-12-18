@@ -13,9 +13,9 @@ import numpy as np
 
 from .optimization import fit_model
 from .postprocessing import drop_small_line_items
-from .potentials import (BACKGROUND_LABEL, allowed_pairs, field_presence_penalties, field_skip_penalties,
-                         fit_pairwise, fit_unary, min_line_item_fields, pairwise_potential, training_blank_form,
-                         unary_potential)
+from .potentials import (BACKGROUND_LABEL, allowed_pairs, content_training_data, field_presence_penalties,
+                         field_skip_penalties, fit_pairwise, fit_unary, min_line_item_fields, pairwise_potential,
+                         training_blank_form, unary_potential)
 from .preprocessing import glue_test_annotation, glue_training_page
 
 
@@ -42,11 +42,15 @@ class PreparedTraining:
     there is a single training page.
     single_item_labels: labels with at most one line item per page (fit_model(single_item_labels=...)), e.g. the
     standard field line item of the VRDU standarditem mode. None: no limit.
+    content_regressions: {"token": ContentRegression, "unit": ContentRegression} logistic regressions of the content
+    feature shared by several template components (fitted on the content_training_data() of all of them, see
+    prepared_content_training_data()), used by the token and the unit level unary models instead of fitting one on
+    these training pages. A missing level or None (default): fitted on these training pages.
     """
 
     def __init__(self, train_pages, glue=True, glue_min_prob=0.3, skip_penalty=5.0, per_field_skip=False,
                  skip_prior_weight=1.0, presence_labels=None, presence_penalty=None, blank_images=None,
-                 single_item_labels=None, **unary_kwargs):
+                 single_item_labels=None, content_regressions=None, **unary_kwargs):
         self.glue, self.glue_min_prob = glue, glue_min_prob
         self.skip_penalty = skip_penalty
         self.presence_penalty = None
@@ -57,9 +61,11 @@ class PreparedTraining:
         if "blank" not in unary_kwargs:
             unary_kwargs = {**unary_kwargs, "blank": training_blank_form(train_pages, unary_kwargs.get("weights"),
                                                                          extra_images=blank_images)}
-        self.token_unary = fit_unary(train_pages, **unary_kwargs) if glue else None
+        content_regressions = content_regressions or {}
+        self.token_unary = fit_unary(train_pages, content_regression=content_regressions.get("token"),
+                                     **unary_kwargs) if glue else None
         unit_pages = [glue_training_page(page) for page in train_pages] if glue else train_pages
-        self.unit_unary = fit_unary(unit_pages, **unary_kwargs)
+        self.unit_unary = fit_unary(unit_pages, content_regression=content_regressions.get("unit"), **unary_kwargs)
         self.pairwise = fit_pairwise(unit_pages) if allowed_pairs(unit_pages) else None
         self.min_fields = min_line_item_fields(unit_pages)
         if per_field_skip:
@@ -68,6 +74,27 @@ class PreparedTraining:
             self.presence_penalty = field_presence_penalties(
                 unit_pages, presence_labels, skip_penalty if presence_penalty is None else presence_penalty,
                 skip_prior_weight, per_field=per_field_skip)
+
+
+def prepared_content_training_data(train_pages, glue=True, blank_images=None, weights=None, blank=None):
+    """
+    The training rows of the content logistic regressions that PreparedTraining(train_pages, glue=glue,
+    blank_images=blank_images, weights=weights) fits: {"token": (X, y), "unit": (X, y)} (content_training_data() of
+    the training pages and of the glued training pages, with the same blank form; "token" only with glue). A level is
+    None when the content feature is not used. Stacked over template components, they fit regressions shared by all
+    of them (ContentRegression.from_training_data(), PreparedTraining(content_regressions=...)).
+    blank: the blank form, if already computed (else from the training pages and blank_images).
+    """
+    if not train_pages:
+        return {"token": None, "unit": None} if glue else {"unit": None}
+    if blank is None:
+        blank = training_blank_form(train_pages, weights, extra_images=blank_images)
+    out = {}
+    if glue:
+        out["token"] = content_training_data(train_pages, weights, blank)
+    unit_pages = [glue_training_page(page) for page in train_pages] if glue else train_pages
+    out["unit"] = content_training_data(unit_pages, weights, blank)
+    return out
 
 
 def label_page_prepared(test_annotation, prepared, drop_small=True, fit_kwargs=None, explain=False):

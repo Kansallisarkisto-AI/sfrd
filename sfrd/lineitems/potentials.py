@@ -610,10 +610,110 @@ def training_blank_form(pooled_training_annotations, weights=None, extra_images=
     return blank_form([ann.get("image") for ann in pooled_training_annotations] + list(extra_images or []))
 
 
+def landmark_scale(pooled_training_annotations):
+    """
+    Landmark density scale of the content feature: the LANDMARK_SCALE_PERCENTILE of the training boxes' densities
+    (landmark_density()), or their largest density if that percentile is 0 (most training boxes have no landmark),
+    or 1 if every density is 0. The scaled density is clipped to 0..1 (see content_inputs()).
+    """
+    train_density = np.concatenate([landmark_density(ann) for ann in pooled_training_annotations])
+    scale = float(np.percentile(train_density, LANDMARK_SCALE_PERCENTILE)) if len(train_density) else 0.0
+    if scale <= 0:
+        scale = float(train_density.max()) if len(train_density) else 0.0
+    return scale if scale > 0 else 1.0
+
+
+CONTENT_FEATURE_NAMES = ["density", "new_ink", "density_x_new_ink"]
+
+
+def content_inputs(annotation, landmark_scale, blank):
+    """
+    (n_boxes, 3) inputs of the content logistic regression of the boxes of an annotation (needs "landmarks"), in the
+    frame of one template component: [d, i, d * i] with d = landmark density / landmark_scale clipped to 0..1 and
+    i = new ink fraction against the blank form of the component (see ContentModel)
+    """
+    density = landmark_density(annotation)
+    if density is None:
+        raise ValueError("the unary model uses landmark counts (the training pages have \"landmarks\"), "
+                         "but the test annotation has no \"landmarks\"")
+    d = np.minimum(density / landmark_scale, 1.0)
+    i = new_ink_fraction(annotation["image"], annotation["boxes"], blank)
+    return np.stack([d, i, d * i], axis=1)
+
+
+def content_labels(pooled_training_annotations):
+    """Targets of the content logistic regression: whether each training box is a field (not background)"""
+    return np.array([box["label"] != BACKGROUND_LABEL for ann in pooled_training_annotations for box in ann["boxes"]],
+                    dtype=bool)
+
+
+def content_training_data(pooled_training_annotations, weights=None, blank=None):
+    """
+    (X, y) training rows of the content logistic regression of one template component (content_inputs() of its
+    training boxes in its own frame, with its own landmark scale and blank form, and content_labels()), for fitting
+    one ContentRegression on several components (see UnaryModel(content_regression=...)). None if fit_unary() with
+    these weights does not use the content feature on these pages (see uses_content_feature()).
+    blank: the blank form (training_blank_form()), if already computed.
+    """
+    if not uses_content_feature(pooled_training_annotations, weights):
+        return None
+    scale = landmark_scale(pooled_training_annotations)
+    if blank is None:
+        blank = training_blank_form(pooled_training_annotations, weights)
+    X = np.vstack([content_inputs(ann, scale, blank) for ann in pooled_training_annotations])
+    return X, content_labels(pooled_training_annotations)
+
+
+class ContentRegression:
+    """
+    The logistic regression of ContentModel: P(not background) from rows of content_inputs(). Fitted on the training
+    boxes of one template component (ContentModel) or on those of many components stacked together (each in its own
+    frame, see content_training_data()), in which case every component shares it.
+    class_weight="balanced", so that the few field boxes are not swamped by the background boxes. If the rows have a
+    single class, the probability is a constant (1 if they are all fields, else 0).
+    """
+
+    def __init__(self, X, y, C=1.0):
+        X = np.asarray(X, dtype=np.float64).reshape(-1, len(CONTENT_FEATURE_NAMES))
+        y = np.asarray(y, dtype=bool)
+        self.feature_names = list(CONTENT_FEATURE_NAMES)
+        self.n_train, self.n_fields = len(y), int(y.sum())
+        self.model, self.constant = None, None
+        if len(y) == 0 or y.all() or not y.any():
+            self.constant = float(len(y) > 0 and y.all())
+        else:
+            self.model = LogisticRegression(C=C, class_weight="balanced", max_iter=1000).fit(X, y)
+
+    @classmethod
+    def from_training_data(cls, data, C=1.0):
+        """
+        One regression from the content_training_data() of several template components (None entries are skipped);
+        None if there is no data
+        """
+        data = [d for d in data if d is not None]
+        if not data:
+            return None
+        return cls(np.vstack([X for X, _ in data]), np.concatenate([y for _, y in data]), C=C)
+
+    def probability(self, X):
+        """P(not background) of rows of content_inputs()"""
+        if self.model is None:
+            return np.full(len(X), self.constant)
+        return self.model.predict_proba(X)[:, 1]
+
+    def summary(self):
+        """Inputs, coefficients and intercept (None for a constant model), for inspection"""
+        out = {"inputs": self.feature_names, "coef": None, "intercept": None, "constant": self.constant,
+               "n_train": self.n_train, "n_fields": self.n_fields}
+        if self.model is not None:
+            out.update(coef=self.model.coef_[0].tolist(), intercept=float(self.model.intercept_[0]))
+        return out
+
+
 class ContentModel:
     """
-    P(not background) of OCR boxes in the frame of one template component, a logistic regression fitted on the
-    training boxes (background vs any field). Inputs, see inputs():
+    P(not background) of OCR boxes in the frame of one template component, a logistic regression (ContentRegression)
+    fitted on the training boxes (background vs any field). Inputs, see inputs():
       d = landmark density / landmark_scale clipped to 0..1 (printed template content has many landmarks)
       i = new ink pixels against the blank form per pixel of the box (written content is new ink)
     and features [d, i, d * i]. blank: the blank form (training_blank_form(), which can add unlabeled pages of the
@@ -621,49 +721,41 @@ class ContentModel:
     is its own blank form: i is 0 on every training box, so the fit gives i (and d * i) no weight.
     class_weight="balanced", so that the few field boxes are not swamped by the background boxes. If the training
     boxes have a single class, the probability is a constant (1 if they are all fields, else 0).
+    regression: a ContentRegression already fitted, e.g. on the training boxes of every template component
+    (ContentRegression.from_training_data()), used instead of fitting one on this component's boxes. The inputs are
+    still computed in this component's frame, with its landmark scale and blank form. None (default): fit on this
+    component alone.
     """
 
-    def __init__(self, pooled_training_annotations, landmark_scale, blank=None, C=1.0):
+    def __init__(self, pooled_training_annotations, landmark_scale, blank=None, C=1.0, regression=None):
         self.landmark_scale = landmark_scale
         if blank is None:
             blank = blank_form([ann["image"] for ann in pooled_training_annotations])
         self.blank = blank
-        self.feature_names = ["density", "new_ink", "density_x_new_ink"]
+        self.feature_names = list(CONTENT_FEATURE_NAMES)
         X = np.vstack([self.inputs(ann) for ann in pooled_training_annotations])
-        y = np.array([box["label"] != BACKGROUND_LABEL for ann in pooled_training_annotations for box in ann["boxes"]])
-        self.model, self.constant = None, None
-        if len(y) == 0 or y.all() or not y.any():
-            self.constant = float(len(y) > 0 and y.all())
-        else:
-            self.model = LogisticRegression(C=C, class_weight="balanced", max_iter=1000).fit(X, y)
+        self.shared = regression is not None
+        self.regression = regression if regression is not None else ContentRegression(
+            X, content_labels(pooled_training_annotations), C=C)
+        self.model, self.constant = self.regression.model, self.regression.constant
         self.train_inputs = X
 
     def inputs(self, annotation):
         """(n_boxes, n_inputs) logistic regression inputs of the boxes of an annotation (needs "landmarks")"""
-        density = landmark_density(annotation)
-        if density is None:
-            raise ValueError("the unary model uses landmark counts (the training pages have \"landmarks\"), "
-                             "but the test annotation has no \"landmarks\"")
-        d = np.minimum(density / self.landmark_scale, 1.0)
-        i = new_ink_fraction(annotation["image"], annotation["boxes"], self.blank)
-        return np.stack([d, i, d * i], axis=1)
+        return content_inputs(annotation, self.landmark_scale, self.blank)
 
     def probability(self, X):
         """P(not background) of rows of inputs()"""
-        if self.model is None:
-            return np.full(len(X), self.constant)
-        return self.model.predict_proba(X)[:, 1]
+        return self.regression.probability(X)
 
     def summary(self):
-        """Inputs, coefficients and intercept (None for a constant model), for inspection"""
-        if self.model is None:
-            return {"inputs": self.feature_names, "coef": None, "intercept": None, "constant": self.constant}
-        return {"inputs": self.feature_names, "coef": self.model.coef_[0].tolist(),
-                "intercept": float(self.model.intercept_[0]), "constant": None}
+        """Inputs, coefficients and intercept (None for a constant model), for inspection; "shared": whether the
+        regression is shared by several template components (fitted on all of them) rather than fitted on this one"""
+        return {**self.regression.summary(), "shared": self.shared}
 
 
 def unary_potential(test_annotation, pooled_training_annotations, k=3, weights=None, smoothing=0.01,
-                    label_balance=0.0, blank=None):
+                    label_balance=0.0, blank=None, content_regression=None):
     """
     Calculate unary potential for different possible labels of bounding boxes in test_annotation based on k-NN to the training annotation
 
@@ -675,6 +767,10 @@ def unary_potential(test_annotation, pooled_training_annotations, k=3, weights=N
     and the new ink fraction against the blank form (new_ink_fraction()) and the interaction of the two. The test annotation then needs "landmarks" too, and its image in the frame of the training
     pages. Set weights={"landmarks": 0} to turn it off.
     blank: the blank form (training_blank_form()), if already computed; None computes it from the training pages.
+    content_regression: a ContentRegression fitted on the training boxes of every template component
+                        (ContentRegression.from_training_data() of their content_training_data()), shared instead of
+                        the logistic regression fitted on these training pages alone. None (default): fitted on these
+                        pages. The inputs are computed in the frame of these pages either way.
     label_balance: optional inverse class size weighting of the neighbour votes (see class_balance_weights()).
                    0 (default) is plain inverse distance k-NN. With label_balance > 0 every neighbour's vote is also
                    multiplied by (size of its label) ** -label_balance, so that the dominant BACKGROUND_LABEL (and
@@ -683,7 +779,8 @@ def unary_potential(test_annotation, pooled_training_annotations, k=3, weights=N
     Returns: (U, labels) where U[p, a] is the log probability of box p having label labels[a], shape (n_boxes, n_labels)
     """
     return fit_unary(pooled_training_annotations, k=k, weights=weights, smoothing=smoothing,
-                     label_balance=label_balance, blank=blank)(test_annotation)
+                     label_balance=label_balance, blank=blank,
+                     content_regression=content_regression)(test_annotation)
 
 
 def fit_unary(pooled_training_annotations, **kwargs):
@@ -699,7 +796,7 @@ class UnaryModel:
     """Fitted unary potential, see fit_unary()"""
 
     def __init__(self, pooled_training_annotations, k=3, weights=None, smoothing=0.01, label_balance=0.0,
-                 blank=None):
+                 blank=None, content_regression=None):
         if label_balance < 0:
             raise ValueError(f"label_balance must be >= 0, got {label_balance}")
         unknown = set(weights or {}) - set(DEFAULT_KNN_WEIGHTS)
@@ -731,17 +828,15 @@ class UnaryModel:
         # training boxes' densities is 1, then clipped to 0..1. If that percentile is 0 (most training boxes have no
         # landmark), the largest training density is 1 instead. A logistic regression of background vs field on the
         # scaled density, the new ink fraction against the blank form and their interaction gives P(not background),
-        # the k-NN feature (see ContentModel)
+        # the k-NN feature (see ContentModel). With content_regression (a ContentRegression fitted on the training boxes
+        # of every template component) that regression is used instead of fitting one on these pages
         self.use_landmarks = uses_content_feature(pooled_training_annotations, weights)
         if self.use_landmarks:
-            train_density = np.concatenate([landmark_density(ann) for ann in pooled_training_annotations])
-            scale = float(np.percentile(train_density, LANDMARK_SCALE_PERCENTILE))
-            if scale <= 0:
-                scale = float(train_density.max())
-            self.landmark_scale = scale if scale > 0 else 1.0
+            self.landmark_scale = landmark_scale(pooled_training_annotations)
             if blank is None:
                 blank = training_blank_form(pooled_training_annotations, weights)
-            self.content = ContentModel(pooled_training_annotations, self.landmark_scale, blank)
+            self.content = ContentModel(pooled_training_annotations, self.landmark_scale, blank,
+                                        regression=content_regression)
             train_landmarks = self._content_feature(self.content.train_inputs)
         else:
             train_landmarks = np.zeros((len(train), 0))
