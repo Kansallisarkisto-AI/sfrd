@@ -45,17 +45,20 @@ BACKGROUND_LABEL = "background"
 # interaction. In 0..1, with a large weight, so that printed template text and written
 # content are far apart in the k-NN whatever their positions. The feature is only used when every training annotation
 # has "landmarks". Called written_content (formerly the "landmarks" key and --landmark_weight).
-# mcp: multiplier of the minimum cost path distance (see mcp_cost_image(), mcp_distance_maps()) between the box
+# mcp: multiplier of the minimum cost path distance (see mcp_cost_image(), mcp_distances()) between the box
 # centroids over the blank form, added to the manhattan distance of the other (weighted) features: crossing template
 # ink (ruled lines, printed text) is expensive, so boxes in different cells of the form are far apart. 0 turns it off.
 DEFAULT_KNN_WEIGHTS = {"cx": 1.0, "cy": 1.0, "written_content": 3.0, "mcp": 1.0}
 
-# minimum cost path distance (see mcp_cost_image()): the blank form is resized to an MCP_GRID x MCP_GRID grid (square,
-# so that a path over white paper costs about the euclidean distance in relative page coordinates, like cx, cy), and
-# a grid cell costs 1 + MCP_INK_COST * (its fraction of template ink) per grid cell travelled. Distances are divided
-# by MCP_GRID (relative to page size).
-MCP_GRID = 256
+# minimum cost path distance (see mcp_cost_image()): the blank form is resized, keeping its aspect ratio, so that its
+# longer side is MCP_MAX_SIDE pixels, and a pixel costs 1 + MCP_INK_COST * (its fraction of template ink) per pixel
+# travelled. Distances are divided by MCP_MAX_SIDE (relative to the longer page side), so a path over white paper
+# costs about the euclidean distance on the page in units of its longer side. The distances are computed when the
+# test page is labeled, one MCP_Geometric run per test box centroid (about 0.25 s each at 1024 pixels).
+# MCP_PATH_EPSILON: the paths of explain() are simplified (cv2.approxPolyDP) with this tolerance in grid pixels.
+MCP_MAX_SIDE = 1024
 MCP_INK_COST = 100.0
+MCP_PATH_EPSILON = 1.0
 
 # geometry columns of the k-NN features, in order (see UnaryModel._geometry())
 GEOMETRY_FEATURES = ("cx", "cy")
@@ -633,38 +636,50 @@ def ink_prior_area(pooled_training_annotations, percentile=INK_PRIOR_PERCENTILE)
     return float(np.percentile(areas, percentile)) if areas else 0.0
 
 
-def mcp_cost_image(blank, grid=MCP_GRID, ink_cost=MCP_INK_COST):
+def mcp_cost_image(blank, max_side=MCP_MAX_SIDE, ink_cost=MCP_INK_COST):
     """
-    (grid, grid) float64 cost image of the minimum cost path distance from a blank form (blank_form(): 0 for template
-    ink, 255 elsewhere): inverted to the ink fraction, resized to a square grid (area average, so a thin ruled line
-    is a fraction of a grid cell), 1 + ink_cost * fraction
+    Cost image of the minimum cost path distance from a blank form (blank_form(): 0 for template ink, 255 elsewhere):
+    inverted to the ink fraction, resized with its aspect ratio kept so that the longer side is max_side pixels (area
+    average when shrinking, so a thin ruled line is a fraction of a pixel), 1 + ink_cost * fraction. float64 (gh, gw).
     """
+    H, W = blank.shape[:2]
+    scale = max_side / max(H, W)
+    gh, gw = max(1, int(round(H * scale))), max(1, int(round(W * scale)))
     ink = (255.0 - blank.astype(np.float32)) / 255.0
-    ink = cv2.resize(ink, (grid, grid), interpolation=cv2.INTER_AREA)
+    ink = cv2.resize(ink, (gw, gh), interpolation=cv2.INTER_AREA if scale < 1 else cv2.INTER_LINEAR)
     return 1.0 + ink_cost * np.clip(ink, 0.0, 1.0).astype(np.float64)
 
 
-def mcp_grid_index(points, grid):
-    """(rows, cols) of the grid cells of relative points (n, 2) of x, y"""
-    p = np.clip(np.floor(np.asarray(points, dtype=np.float64).reshape(-1, 2) * grid), 0, grid - 1).astype(np.int64)
-    return p[:, 1], p[:, 0]
+def mcp_grid_index(points, shape):
+    """(rows, cols) of the pixels of relative points (n, 2) of x, y in a cost image of shape (gh, gw)"""
+    gh, gw = shape[:2]
+    p = np.asarray(points, dtype=np.float64).reshape(-1, 2)
+    cols = np.clip(np.floor(p[:, 0] * gw), 0, gw - 1).astype(np.int64)
+    rows = np.clip(np.floor(p[:, 1] * gh), 0, gh - 1).astype(np.int64)
+    return rows, cols
 
 
-def mcp_distance_maps(cost, points):
+def mcp_path(mcp, end, shape, epsilon=MCP_PATH_EPSILON):
     """
-    Minimum cost path distances (skimage.graph.MCP_Geometric(cost).find_costs()) from every point (relative x, y),
-    divided by the grid size: (maps, index), maps (n_unique, grid, grid) float32 for the unique grid cells of the
-    points, and index (n,) the map of every point
+    The minimum cost path of the last find_costs() of an MCP object to the pixel end = (row, col), simplified with
+    cv2.approxPolyDP(epsilon pixels): (n, 2) float32 relative x, y from the start to the end
     """
-    grid = cost.shape[0]
-    rows, cols = mcp_grid_index(points, grid)
-    cells, index = np.unique(rows * grid + cols, return_inverse=True)
-    mcp = MCP_Geometric(cost)
-    maps = np.empty((len(cells), grid, grid), np.float32)
-    for u, cell in enumerate(cells):
-        costs, _ = mcp.find_costs([(int(cell // grid), int(cell % grid))])
-        maps[u] = costs / grid
-    return maps, index.reshape(-1)
+    gh, gw = shape[:2]
+    pts = np.asarray(mcp.traceback((int(end[0]), int(end[1]))), dtype=np.int32)[:, ::-1]  # (x, y) = (col, row)
+    if len(pts) > 2 and epsilon > 0:
+        pts = cv2.approxPolyDP(pts.reshape(-1, 1, 2), epsilon, False).reshape(-1, 2)
+    return ((pts + 0.5) / np.array([gw, gh])).astype(np.float32)
+
+
+def mcp_distances(cost, start, points):
+    """
+    Minimum cost path distances (skimage.graph.MCP_Geometric(cost).find_costs()) from the relative point start (x, y)
+    to relative points (n, 2), divided by the longer side of the cost image. Returns (n,) float64.
+    """
+    rows, cols = mcp_grid_index(points, cost.shape)
+    r0, c0 = mcp_grid_index([start], cost.shape)
+    costs, _ = MCP_Geometric(cost).find_costs([(int(r0[0]), int(c0[0]))])
+    return costs[rows, cols] / max(cost.shape[:2])
 
 
 def box_centroids(boxes):
@@ -848,7 +863,7 @@ class ContentModel:
 
 
 def unary_potential(test_annotation, pooled_training_annotations, k=3, weights=None, smoothing=0.01,
-                    label_balance=0.0, blank=None, content_regression=None, mcp_grid=MCP_GRID,
+                    label_balance=0.0, blank=None, content_regression=None, mcp_max_side=MCP_MAX_SIDE,
                     mcp_ink_cost=MCP_INK_COST):
     """
     Calculate unary potential for different possible labels of bounding boxes in test_annotation based on k-NN to the training annotation
@@ -866,8 +881,8 @@ def unary_potential(test_annotation, pooled_training_annotations, k=3, weights=N
                         the logistic regression fitted on these training pages alone. None (default): fitted on these
                         pages. The inputs are computed in the frame of these pages either way.
     k-NN distance: the manhattan distance of the weighted features plus weights["mcp"] times the minimum cost path
-    distance between the box centroids over the blank form (mcp_cost_image(blank, mcp_grid, mcp_ink_cost),
-    mcp_distance_maps()), if weights["mcp"] > 0 and there is a blank form.
+    distance between the box centroids over the blank form (mcp_cost_image(blank, mcp_max_side, mcp_ink_cost),
+    mcp_distances()), if weights["mcp"] > 0 and there is a blank form.
     label_balance: optional inverse class size weighting of the neighbour votes (see class_balance_weights()).
                    0 (default) is plain inverse distance k-NN. With label_balance > 0 every neighbour's vote is also
                    multiplied by (size of its label) ** -label_balance, so that the dominant BACKGROUND_LABEL (and
@@ -877,7 +892,7 @@ def unary_potential(test_annotation, pooled_training_annotations, k=3, weights=N
     """
     return fit_unary(pooled_training_annotations, k=k, weights=weights, smoothing=smoothing,
                      label_balance=label_balance, blank=blank, content_regression=content_regression,
-                     mcp_grid=mcp_grid, mcp_ink_cost=mcp_ink_cost)(test_annotation)
+                     mcp_max_side=mcp_max_side, mcp_ink_cost=mcp_ink_cost)(test_annotation)
 
 
 def fit_unary(pooled_training_annotations, **kwargs):
@@ -893,7 +908,7 @@ class UnaryModel:
     """Fitted unary potential, see fit_unary()"""
 
     def __init__(self, pooled_training_annotations, k=3, weights=None, smoothing=0.01, label_balance=0.0,
-                 blank=None, content_regression=None, mcp_grid=MCP_GRID, mcp_ink_cost=MCP_INK_COST):
+                 blank=None, content_regression=None, mcp_max_side=MCP_MAX_SIDE, mcp_ink_cost=MCP_INK_COST):
         if label_balance < 0:
             raise ValueError(f"label_balance must be >= 0, got {label_balance}")
         unknown = set(weights or {}) - set(DEFAULT_KNN_WEIGHTS)
@@ -914,7 +929,7 @@ class UnaryModel:
                              "x": float(box["x"]), "y": float(box["y"]), "w": float(box["w"]), "h": float(box["h"])}
                             for ann in pooled_training_annotations for box in ann["boxes"]]
         self.use_written_content, self.content = False, None
-        self.use_mcp, self.mcp_maps, self.mcp_index, self.mcp_grid = False, None, None, mcp_grid
+        self.use_mcp, self.mcp_cost, self.mcp_max_side, self.mcp_ink_cost = False, None, mcp_max_side, mcp_ink_cost
         if not train:
             self.nn = None
             self.train_feats = np.zeros((0, len(GEOMETRY_FEATURES)))
@@ -944,11 +959,12 @@ class UnaryModel:
         train_feats = np.hstack([self._geometry(train), train_written])
         self.train_feats = train_feats
 
-        # minimum cost path distance over the blank form: one distance map per (grid cell of a) training box centroid
+        # minimum cost path distance over the blank form: the cost image and the pixels of the training box centroids
+        # (the distances are computed from the test box centroids, see _mcp_kneighbors())
         self.use_mcp = uses_mcp_distance(weights) and blank is not None
         if self.use_mcp:
-            self.mcp_cost = mcp_cost_image(blank, mcp_grid, mcp_ink_cost)
-            self.mcp_maps, self.mcp_index = mcp_distance_maps(self.mcp_cost, box_centroids([b for _, b in train]))
+            self.mcp_cost = mcp_cost_image(blank, mcp_max_side, mcp_ink_cost)
+            self.train_mcp_pixels = mcp_grid_index(box_centroids([b for _, b in train]), self.mcp_cost.shape)
 
         # k-NN vote: every neighbour votes for its label with its inverse distance, times the class weight of its
         # label. The vote is done here rather than in KNeighborsClassifier so that each weight is tied to its
@@ -956,23 +972,44 @@ class UnaryModel:
         label_index = {label: a for a, label in enumerate(labels)}
         self.train_label_index = np.array([label_index[label] for label in train_labels])
         self.train_weight = class_balance_weights(train_labels, labels, label_balance)[self.train_label_index]
-        self.nn = NearestNeighbors(n_neighbors=min(k, len(train)), metric="precomputed").fit(
-            self._distances(train_feats, [b for _, b in train]))
+        # manhattan k-NN of the features; with the mcp term, _mcp_kneighbors() finds the neighbours instead
+        self.nn = NearestNeighbors(n_neighbors=min(k, len(train)), metric="manhattan").fit(train_feats)
 
-    def _mcp_distances(self, boxes):
-        """(n_boxes, n_train) minimum cost path distances from the box centroids to the training box centroids"""
-        rows, cols = mcp_grid_index(box_centroids(boxes), self.mcp_grid)
-        return self.mcp_maps[:, rows, cols][self.mcp_index].T.astype(np.float64)
-
-    def _distances(self, feats, boxes):
+    def _mcp_kneighbors(self, feats, boxes, paths=False):
         """
-        (n_boxes, n_train) k-NN distances: manhattan distance of the weighted features plus weights["mcp"] times the
-        minimum cost path distance of the centroids (if used)
+        k nearest training boxes by manhattan distance of the weighted features plus weights["mcp"] times the minimum
+        cost path distance between the centroids. One MCP_Geometric run per distinct pixel of the test centroids gives
+        the distances to every training centroid; the top k is taken while that run's traceback is available, so
+        that the paths to the neighbours can be returned too.
+        Returns (dist, neighbours, mcp, paths): dist, neighbours and mcp of shape (n_boxes, k), mcp the unweighted
+        minimum cost path distances of the neighbours, and paths per box a list of the k paths (mcp_path(), relative
+        x, y from the box centroid to the neighbour's) if paths, else None.
         """
-        D = cdist(feats, self.train_feats, metric="cityblock")
-        if self.use_mcp:
-            D += self.weights["mcp"] * self._mcp_distances(boxes)
-        return D
+        n, n_nb = len(boxes), min(self.k, self.n_train)
+        manhattan = cdist(feats, self.train_feats, metric="cityblock")
+        shape = self.mcp_cost.shape
+        side = max(shape[:2])
+        tr, tc = self.train_mcp_pixels
+        rows, cols = mcp_grid_index(box_centroids(boxes), shape)
+        pixels, inverse = np.unique(rows * shape[1] + cols, return_inverse=True)
+        inverse = inverse.reshape(-1)
+        order = np.argsort(inverse, kind="stable")
+        starts = np.searchsorted(inverse[order], np.arange(len(pixels) + 1))
+        dist = np.zeros((n, n_nb))
+        neighbours = np.zeros((n, n_nb), dtype=np.int64)
+        mcp_d = np.zeros((n, n_nb))
+        out_paths = [None] * n if paths else None
+        mcp = MCP_Geometric(self.mcp_cost)
+        for u, pixel in enumerate(pixels):
+            costs, _ = mcp.find_costs([(int(pixel // shape[1]), int(pixel % shape[1]))])
+            g = costs[tr, tc] / side
+            for i in order[starts[u]:starts[u + 1]]:
+                D = manhattan[i] + self.weights["mcp"] * g
+                nb = np.argsort(D, kind="stable")[:n_nb]
+                neighbours[i], dist[i], mcp_d[i] = nb, D[nb], g[nb]
+                if paths:
+                    out_paths[i] = [mcp_path(mcp, (tr[j], tc[j]), shape) for j in nb]
+        return dist, neighbours, mcp_d, out_paths
 
     def _geometry(self, boxes):
         w = self.weights
@@ -1012,15 +1049,15 @@ class UnaryModel:
                 "weights": dict(self.weights), "boxes": self.train_boxes, "features": self.train_feats,
                 "landmark_scale": getattr(self, "landmark_scale", None),
                 "ink_prior_area": getattr(self, "ink_prior_area", None),
-                "mcp": {"used": self.use_mcp, "grid": self.mcp_grid,
-                        "n_maps": 0 if self.mcp_maps is None else len(self.mcp_maps)},
+                "mcp": {"used": self.use_mcp, "max_side": self.mcp_max_side, "ink_cost": self.mcp_ink_cost,
+                        "shape": None if self.mcp_cost is None else list(self.mcp_cost.shape[:2])},
                 "content_model": self.content.summary() if self.content is not None else None}
 
     def __call__(self, test_annotation):
-        details = self.explain(test_annotation)
+        details = self.explain(test_annotation, mcp_paths=False)
         return details["U"], details["labels"]
 
-    def explain(self, test_annotation):
+    def explain(self, test_annotation, mcp_paths=True):
         """
         The unary potential with everything it was computed from:
           "U", "labels": as __call__() (log probabilities, shape (n_boxes, n_labels))
@@ -1029,6 +1066,12 @@ class UnaryModel:
           "neighbours": (n_boxes, n_neighbours) indices of the nearest training boxes (rows of train_feats and
                         train_boxes), sorted by distance, "distances": their distances (manhattan + mcp term), "votes": their votes
                         (inverse distance times class weight, before normalization)
+          "mcp_distances": (n_boxes, n_neighbours) unweighted minimum cost path distances of the neighbours
+                           (relative to the longer page side; the distance has weights["mcp"] times them), None
+                           without the mcp term
+          "mcp_paths": per box, the minimum cost paths to its neighbours ((m, 2) float32 relative x, y in the frame
+                       of the training pages, from the box centroid to the neighbour's), if mcp_paths and the mcp
+                       term is used, else None
         """
         labels = self.labels
         test = [(test_annotation["image"], box) for box in test_annotation["boxes"]]
@@ -1037,7 +1080,8 @@ class UnaryModel:
             return {"U": np.zeros((0, len(labels))), "labels": labels,
                     "features": np.zeros((0, len(self.feature_names()))),
                     "neighbours": np.zeros((0, n_nb), dtype=np.int64), "distances": np.zeros((0, n_nb)),
-                    "votes": np.zeros((0, n_nb))}
+                    "votes": np.zeros((0, n_nb)), "mcp_distances": np.zeros((0, n_nb)) if self.use_mcp else None,
+                    "mcp_paths": [] if self.use_mcp and mcp_paths else None}
         if self.nn is None:
             raise ValueError("no training boxes")
         if self.use_written_content:
@@ -1046,9 +1090,13 @@ class UnaryModel:
             test_written = np.zeros((len(test), 0))
         test_feats = np.hstack([self._geometry(test), test_written])
 
-        test_boxes = [box for _, box in test]
         # shape (n_test, n_neighbours), sorted by distance
-        dist, neighbours = self.nn.kneighbors(self._distances(test_feats, test_boxes))
+        if self.use_mcp:
+            dist, neighbours, mcp_d, paths = self._mcp_kneighbors(test_feats, [box for _, box in test],
+                                                                  paths=mcp_paths)
+        else:
+            dist, neighbours = self.nn.kneighbors(test_feats)
+            mcp_d, paths = None, None
 
         # inverse distance as in KNeighborsClassifier(weights="distance"): if a query has zero distance neighbours
         # (exact matches), only they vote, with equal weight
@@ -1067,4 +1115,4 @@ class UnaryModel:
         # smoothing keeps labels without neighbours possible (finite log probability)
         U = (U + self.smoothing) / (1 + len(labels) * self.smoothing)
         return {"U": np.log(U), "labels": labels, "features": test_feats, "neighbours": neighbours,
-                "distances": dist, "votes": vote}
+                "distances": dist, "votes": vote, "mcp_distances": mcp_d, "mcp_paths": paths}
