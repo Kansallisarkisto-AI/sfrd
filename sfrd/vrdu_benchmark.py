@@ -79,17 +79,18 @@
 #    "training": {root key: UnaryModel.training_table() of the root's model of this mode: "feature_names",
 #                 "feature_scales" (column = raw feature * scale), "labels", "k", "weights",
 #                 "landmark_scale", "boxes" ([{"key", "label", "text", "x", "y", "w", "h"}] in the root frame),
-#                 "mcp" ({"used", "max_side", "ink_cost", "shape"}: the minimum cost path term of the distance),
+#                 "ink" ({"used", "thickness", "band_pixels", "shape"}: the ink crossing term of the
+#                 distance, see potentials.InkCrossing),
 #                 "features" ((n_train, n_features) float32)},
 #    "pages": {page key: {"root", "units" ([{"text", "box": [x, y, w, h] in the root frame,
 #                                            "orig": [x, y, w, h] in the page's own frame, "label": fitted label}]),
 #                         "features" ((n_units, n_features) float32), "neighbours" ((n_units, k) int32, rows of the
 #                         root's training "features"), "distances", "votes" ((n_units, k) float32),
-#                         "mcp_distances" ((n_units, k) float32 unweighted minimum cost path distances between the
-#                         unit's centroid and each neighbour's, relative to the longer page side; "distances" has
-#                         weights["mcp"] times them; None without the mcp term), "mcp_paths" (per unit, per neighbour
-#                         a list of [x, y] (relative, in the root frame) of the minimum cost path from the unit's
-#                         centroid to the neighbour's; None without the mcp term),
+#                         "ink_costs" ((n_units, k) float32 unweighted ink crossing costs of the manhattan paths
+#                         between the unit's centroid and each neighbour's, relative to the longer page side;
+#                         "distances" has weights["ink"] times them; None without the ink term), "ink_paths"
+#                         ((n_units, k, 3, 2) float32 relative x, y in the root frame of the unit's centroid, the
+#                         corner of the cheaper manhattan path and the neighbour's centroid; None without the ink term),
 #                         "log_U" ((n_units, n_labels) float32, columns: the root's "labels"),
 #                         "line_items" (fitted line items, lists of unit indices),
 #                         "edges" ([[p, q, label_a, label_b]] chosen by fit_model(), before small line items are
@@ -576,10 +577,10 @@ def mode_training_pages(pooled, modes, line_fields, standard_fields):
 
 
 def content_weights(options):
-    """k-NN weights of the unary potential (the content feature weight, --written_content_weight, and the minimum
-    cost path distance weight, --mcp_weight)"""
+    """k-NN weights of the unary potential (the content feature weight, --written_content_weight, and the ink crossing
+    weight, --ink_weight)"""
     return {"written_content": options.get("written_content_weight", DEFAULT_KNN_WEIGHTS["written_content"]),
-            "mcp": options.get("mcp_weight", DEFAULT_KNN_WEIGHTS["mcp"])}
+            "ink": options.get("ink_weight", DEFAULT_KNN_WEIGHTS["ink"])}
 
 
 class RootModel:
@@ -977,11 +978,10 @@ def knn_page_record(result, root):
                           "box": [float(unit["x"]), float(unit["y"]), float(unit["w"]), float(unit["h"])],
                           "orig": [float(x0), float(y0), float(x1 - x0), float(y1 - y0)]})
     fit = result.get("fit") or {}
-    mcp_d, mcp_paths = knn.get("mcp_distances"), knn.get("mcp_paths")
+    ink_costs, ink_paths = knn.get("ink_costs"), knn.get("ink_paths")
     return {"root": root, "units": out_units, "features": np.asarray(knn["features"], np.float32),
-            "mcp_distances": None if mcp_d is None else np.asarray(mcp_d, np.float32),
-            "mcp_paths": None if mcp_paths is None else [[np.round(np.asarray(path, np.float64), 5).tolist()
-                                                         for path in unit_paths] for unit_paths in mcp_paths],
+            "ink_costs": None if ink_costs is None else np.asarray(ink_costs, np.float32),
+            "ink_paths": None if ink_paths is None else np.asarray(ink_paths, np.float32),
             "neighbours": np.asarray(knn["neighbours"], np.int32),
             "distances": np.asarray(knn["distances"], np.float32), "votes": np.asarray(knn["votes"], np.float32),
             "log_U": np.asarray(knn["U"], np.float32),
@@ -1234,7 +1234,7 @@ def run_split(split_file, dataset_dir, meta, records, args):
                        "max_pooled": args.max_pooled, "skip_penalty": args.skip_penalty,
                        "per_field_skip": not args.uniform_skip_penalty,
                        "skip_prior_weight": args.skip_prior_weight,
-                       "written_content_weight": args.written_content_weight, "mcp_weight": args.mcp_weight, "save_knn": args.save_knn,
+                       "written_content_weight": args.written_content_weight, "ink_weight": args.ink_weight, "save_knn": args.save_knn,
                        "standard_presence": not args.chain_standard_skip,
                        "standard_presence_penalty": args.standard_presence_penalty})
     # --content_model global: one logistic regression of the unary content feature per mode and level, fitted on the
@@ -1311,7 +1311,7 @@ def run_split(split_file, dataset_dir, meta, records, args):
                             "skip_prior_weight": args.skip_prior_weight, "standard_copy": args.standard_copy,
                             "standard_presence": not args.chain_standard_skip,
                             "standard_presence_penalty": args.standard_presence_penalty,
-                            "written_content_weight": args.written_content_weight, "mcp_weight": args.mcp_weight, "content_model": args.content_model},
+                            "written_content_weight": args.written_content_weight, "ink_weight": args.ink_weight, "content_model": args.content_model},
                    "results": results}
         with open(out_dir / f"{split_name}-{args.eval_set}_predictions.json", "w", encoding="utf-8") as f:
             json.dump(payload, f)
@@ -1408,10 +1408,10 @@ def main():
     parser.add_argument("--skip_prior_weight", type=float, default=1.0,
                         help="pseudo-line items with the field that smooth the per field skip penalty towards the "
                              "full --skip_penalty (0 = raw training fractions)")
-    parser.add_argument("--mcp_weight", type=float, default=DEFAULT_KNN_WEIGHTS["mcp"],
-                        help="weight of the minimum cost path distance between unit centroids over the blank form "
-                             "(crossing template ink such as ruled lines is expensive), added to the manhattan "
-                             "distance of the k-NN features (0 = off)")
+    parser.add_argument("--ink_weight", type=float, default=DEFAULT_KNN_WEIGHTS["ink"],
+                        help="weight of the ink crossing cost of the manhattan path between unit centroids over the "
+                             "blank form (the length of the path on template ink such as ruled lines, relative to "
+                             "the longer page side), added to the manhattan distance of the k-NN features (0 = off)")
     parser.add_argument("--written_content_weight", "--landmark_weight", dest="written_content_weight", type=float,
                         default=DEFAULT_KNN_WEIGHTS["written_content"],
                         help="k-NN weight of the unary content feature: P(not background) of a logistic regression "

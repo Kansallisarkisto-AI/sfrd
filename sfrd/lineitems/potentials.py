@@ -25,9 +25,9 @@ from conjugate.models import normal, normal_predictive
 from sklearn.linear_model import LogisticRegression
 from sklearn.neighbors import NearestNeighbors
 
+from scipy import sparse
 from scipy.spatial.distance import cdist
 from scipy.stats import gaussian_kde
-from skimage.graph import MCP_Geometric
 
 
 # label of OCR units that belong to no field
@@ -45,20 +45,21 @@ BACKGROUND_LABEL = "background"
 # interaction. In 0..1, with a large weight, so that printed template text and written
 # content are far apart in the k-NN whatever their positions. The feature is only used when every training annotation
 # has "landmarks". Called written_content (formerly the "landmarks" key and --landmark_weight).
-# mcp: multiplier of the minimum cost path distance (see mcp_cost_image(), mcp_distances()) between the box
-# centroids over the blank form, added to the manhattan distance of the other (weighted) features: crossing template
-# ink (ruled lines, printed text) is expensive, so boxes in different cells of the form are far apart. 0 turns it off.
-DEFAULT_KNN_WEIGHTS = {"cx": 1.0, "cy": 1.0, "written_content": 3.0, "mcp": 1.0}
+# ink: multiplier of the ink crossing cost (see InkCrossing) of the manhattan path between the box centroids over the
+# blank form, outside the two boxes, added to the manhattan distance of the other (weighted) features: the length of
+# the path that runs over template ink (ruled lines, printed text), relative to the longer page side. With weight w
+# the path costs 1 per unit length on paper and 1 + w on ink, so boxes in different cells of the form are far apart.
+# Crossing a ruled line is about 0.003 (its width dilated by BLANK_GROW, at 300 dpi), so the default 100 makes it about
+# 0.3, the width of a cell. Written content that is at the same place on most pages is template ink in the blank form
+# too, so a path through another field's usual place costs about as much as a line. 0 turns it off.
+DEFAULT_KNN_WEIGHTS = {"cx": 1.0, "cy": 1.0, "written_content": 3.0, "ink": 100.0}
 
-# minimum cost path distance (see mcp_cost_image()): the blank form is resized, keeping its aspect ratio, so that its
-# longer side is MCP_MAX_SIDE pixels, and a pixel costs 1 + MCP_INK_COST * (its fraction of template ink) per pixel
-# travelled. Distances are divided by MCP_MAX_SIDE (relative to the longer page side), so a path over white paper
-# costs about the euclidean distance on the page in units of its longer side. The distances are computed when the
-# test page is labeled, one MCP_Geometric run per test box centroid (about 0.25 s each at 1024 pixels).
-# MCP_PATH_EPSILON: the paths of explain() are simplified (cv2.approxPolyDP) with this tolerance in grid pixels.
-MCP_MAX_SIDE = 1024
-MCP_INK_COST = 100.0
-MCP_PATH_EPSILON = 1.0
+# ink crossing cost (see InkCrossing): the template ink of the blank form, at its full resolution, is averaged across a
+# band of INK_PATH_THICKNESS (relative to the longer side, at least one pixel; 13 pixels at 300 dpi) around the path,
+# so that a gap in a ruled line or a stray pixel only counts in part and a thin line still counts in full.
+INK_PATH_THICKNESS = 0.004
+# max number of (point, point) pairs whose ink costs are computed at once (InkCrossing.costs() works in row chunks)
+_INK_CHUNK = 1 << 20
 
 # geometry columns of the k-NN features, in order (see UnaryModel._geometry())
 GEOMETRY_FEATURES = ("cx", "cy")
@@ -636,50 +637,147 @@ def ink_prior_area(pooled_training_annotations, percentile=INK_PRIOR_PERCENTILE)
     return float(np.percentile(areas, percentile)) if areas else 0.0
 
 
-def mcp_cost_image(blank, max_side=MCP_MAX_SIDE, ink_cost=MCP_INK_COST):
+class InkCrossing:
     """
-    Cost image of the minimum cost path distance from a blank form (blank_form(): 0 for template ink, 255 elsewhere):
-    inverted to the ink fraction, resized with its aspect ratio kept so that the longer side is max_side pixels (area
-    average when shrinking, so a thin ruled line is a fraction of a pixel), 1 + ink_cost * fraction. float64 (gh, gw).
+    Cost of crossing template ink along manhattan paths between points, from a blank form (blank_form(): 0 for
+    template ink, 255 elsewhere), at its full resolution. The ink is averaged across a band of thickness (relative to
+    the longer side) around the path: vertically for horizontal travel, horizontally for vertical travel. Prefix sums
+    along the rows and columns of the two band images (float32, two arrays of the size of the blank form) give the ink
+    of any horizontal or vertical segment in O(1).
+    A manhattan path between a and b is one of two L shapes: horizontal at a's row then vertical at b's column ("h"), or
+    vertical at a's column then horizontal at b's row ("v"); the cost is that of the cheaper one. Costs are the ink
+    length of the path (sum of the band ink over its pixels) divided by the longer side, i.e. relative to the page like
+    the centroid features: crossing a ruled line costs about its (dilated) width (about 0.003 at 300 dpi), travelling
+    along printed text its length. With the boxes of the two points, the part of the path inside either box is not
+    counted: a box sits on its own ink (printed text, or written content that is at the same place on most pages and
+    so is template ink in the blank form), which says nothing about what lies between the two boxes.
     """
-    H, W = blank.shape[:2]
-    scale = max_side / max(H, W)
-    gh, gw = max(1, int(round(H * scale))), max(1, int(round(W * scale)))
-    ink = (255.0 - blank.astype(np.float32)) / 255.0
-    ink = cv2.resize(ink, (gw, gh), interpolation=cv2.INTER_AREA if scale < 1 else cv2.INTER_LINEAR)
-    return 1.0 + ink_cost * np.clip(ink, 0.0, 1.0).astype(np.float64)
 
+    def __init__(self, blank, thickness=INK_PATH_THICKNESS):
+        gh, gw = blank.shape[:2]
+        ink = (blank == 0).astype(np.float32)
+        self.shape, self.side = (gh, gw), max(gh, gw)
+        self.thickness = thickness
+        self.band = band = max(1, int(round(thickness * self.side)))
+        # band averages: across the rows for horizontal travel, across the columns for vertical travel. The prefix sums
+        # are accumulated in float64 and kept in float32 (exact to well under a pixel of ink at page sizes)
+        horizontal = cv2.blur(ink, (1, band), borderType=cv2.BORDER_REPLICATE)
+        self.ph = np.zeros((gh, gw + 1), np.float32)
+        self.ph[:, 1:] = np.cumsum(horizontal, axis=1, dtype=np.float64)
+        del horizontal
+        vertical = cv2.blur(ink, (band, 1), borderType=cv2.BORDER_REPLICATE)
+        self.pv = np.zeros((gh + 1, gw), np.float32)
+        self.pv[1:, :] = np.cumsum(vertical, axis=0, dtype=np.float64)
 
-def mcp_grid_index(points, shape):
-    """(rows, cols) of the pixels of relative points (n, 2) of x, y in a cost image of shape (gh, gw)"""
-    gh, gw = shape[:2]
-    p = np.asarray(points, dtype=np.float64).reshape(-1, 2)
-    cols = np.clip(np.floor(p[:, 0] * gw), 0, gw - 1).astype(np.int64)
-    rows = np.clip(np.floor(p[:, 1] * gh), 0, gh - 1).astype(np.int64)
-    return rows, cols
+    def pixels(self, points):
+        """(rows, cols) of the pixels of relative points (n, 2) of x, y"""
+        gh, gw = self.shape
+        p = np.asarray(points, dtype=np.float64).reshape(-1, 2)
+        cols = np.clip(np.floor(p[:, 0] * gw), 0, gw - 1).astype(np.int64)
+        rows = np.clip(np.floor(p[:, 1] * gh), 0, gh - 1).astype(np.int64)
+        return rows, cols
 
+    def rects(self, boxes):
+        """(row0, col0, row1, col1) pixel rectangles (inclusive) of relative boxes (n, 4) of x, y, w, h"""
+        gh, gw = self.shape
+        b = np.asarray(boxes, dtype=np.float64).reshape(-1, 4)
+        c0 = np.clip(np.floor(b[:, 0] * gw), 0, gw - 1).astype(np.int64)
+        r0 = np.clip(np.floor(b[:, 1] * gh), 0, gh - 1).astype(np.int64)
+        c1 = np.clip(np.ceil((b[:, 0] + b[:, 2]) * gw) - 1, c0, gw - 1).astype(np.int64)
+        r1 = np.clip(np.ceil((b[:, 1] + b[:, 3]) * gh) - 1, r0, gh - 1).astype(np.int64)
+        return r0, c0, r1, c1
 
-def mcp_path(mcp, end, shape, epsilon=MCP_PATH_EPSILON):
-    """
-    The minimum cost path of the last find_costs() of an MCP object to the pixel end = (row, col), simplified with
-    cv2.approxPolyDP(epsilon pixels): (n, 2) float32 relative x, y from the start to the end
-    """
-    gh, gw = shape[:2]
-    pts = np.asarray(mcp.traceback((int(end[0]), int(end[1]))), dtype=np.int32)[:, ::-1]  # (x, y) = (col, row)
-    if len(pts) > 2 and epsilon > 0:
-        pts = cv2.approxPolyDP(pts.reshape(-1, 1, 2), epsilon, False).reshape(-1, 2)
-    return ((pts + 0.5) / np.array([gw, gh])).astype(np.float32)
+    def _row_range(self, r, lo, hi):
+        """band ink of horizontal segments at rows r, columns lo..hi (inclusive; 0 where hi < lo)"""
+        hi1 = np.maximum(hi + 1, lo)
+        return self.ph[r, hi1] - self.ph[r, np.minimum(lo, hi1)]
 
+    def _col_range(self, c, lo, hi):
+        """band ink of vertical segments at columns c, rows lo..hi (inclusive; 0 where hi < lo)"""
+        hi1 = np.maximum(hi + 1, lo)
+        return self.pv[hi1, c] - self.pv[np.minimum(lo, hi1), c]
 
-def mcp_distances(cost, start, points):
-    """
-    Minimum cost path distances (skimage.graph.MCP_Geometric(cost).find_costs()) from the relative point start (x, y)
-    to relative points (n, 2), divided by the longer side of the cost image. Returns (n,) float64.
-    """
-    rows, cols = mcp_grid_index(points, cost.shape)
-    r0, c0 = mcp_grid_index([start], cost.shape)
-    costs, _ = MCP_Geometric(cost).find_costs([(int(r0[0]), int(c0[0]))])
-    return costs[rows, cols] / max(cost.shape[:2])
+    @staticmethod
+    def _vertical_rows(r_from, r_to):
+        """rows of a vertical leg from r_from (excluded, the corner or the start) to r_to (included): lo, hi"""
+        down = r_to > r_from
+        return np.where(down, r_from + 1, r_to), np.where(down, r_to, r_from - 1)
+
+    def _leg_costs(self, r, lo, hi, axis, rects):
+        """
+        Band ink of axis-aligned legs (axis 1: horizontal at rows r, columns lo..hi; axis 0: vertical at columns r,
+        rows lo..hi) minus the ink of their parts inside the rectangles: rects is a list of (sign, (r0, c0, r1, c1)),
+        +1 to remove a rectangle's part, -1 to add back the part of an overlap counted twice
+        """
+        total = self._row_range(r, lo, hi) if axis == 1 else self._col_range(r, lo, hi)
+        for sign, (r0, c0, r1, c1) in rects:
+            if axis == 1:  # the row is inside the rectangle: the columns of the overlap
+                inside = (r >= r0) & (r <= r1)
+                part = self._row_range(r, np.maximum(lo, c0), np.minimum(hi, c1))
+            else:
+                inside = (r >= c0) & (r <= c1)
+                part = self._col_range(r, np.maximum(lo, r0), np.minimum(hi, r1))
+            total = total - sign * np.where(inside, part, 0.0)
+        return np.maximum(total, 0.0)
+
+    def costs(self, a, b, boxes_a=None, boxes_b=None):
+        """
+        Ink costs of the manhattan paths between every point of a (n, 2) and every point of b (m, 2) (relative x, y):
+        (cost, horizontal_first), both (n, m): cost relative to the longer side, horizontal_first whether the cheaper
+        path goes horizontally at a's row first (else vertically at a's column first). boxes_a (n, 4), boxes_b (m, 4):
+        relative x, y, w, h of the boxes of the points; the parts of the paths inside them are not counted.
+        Computed in chunks of rows of a, at most _INK_CHUNK pairs at once.
+        """
+        a = np.asarray(a, dtype=np.float64).reshape(-1, 2)
+        b = np.asarray(b, dtype=np.float64).reshape(-1, 2)
+        n, m = len(a), len(b)
+        cost, horizontal_first = np.zeros((n, m)), np.zeros((n, m), dtype=bool)
+        step = max(1, _INK_CHUNK // max(m, 1))
+        for start in range(0, n, step):
+            rows = slice(start, start + step)
+            cost[rows], horizontal_first[rows] = self._costs(
+                a[rows], b, None if boxes_a is None else np.asarray(boxes_a, dtype=np.float64).reshape(-1, 4)[rows],
+                boxes_b)
+        return cost, horizontal_first
+
+    def _costs(self, a, b, boxes_a, boxes_b):
+        """costs() of one chunk"""
+        ra, ca = self.pixels(a)
+        rb, cb = self.pixels(b)
+        RA, CA = ra[:, None], ca[:, None]
+        RB, CB = rb[None, :], cb[None, :]
+        rects = []
+        if boxes_a is not None and boxes_b is not None:
+            A = tuple(x[:, None] for x in self.rects(boxes_a))
+            B = tuple(x[None, :] for x in self.rects(boxes_b))
+            # the overlap of the two boxes (empty where they do not overlap: then r1 < r0 or c1 < c0, nothing inside)
+            AB = (np.maximum(A[0], B[0]), np.maximum(A[1], B[1]), np.minimum(A[2], B[2]), np.minimum(A[3], B[3]))
+            rects = [(1, A), (1, B), (-1, AB)]
+        # "h": horizontal at row ra from ca to cb, then vertical at column cb from ra (excluded) to rb
+        lo_v, hi_v = self._vertical_rows(RA, RB)
+        h = (self._leg_costs(RA, np.minimum(CA, CB), np.maximum(CA, CB), 1, rects)
+             + self._leg_costs(CB, lo_v, hi_v, 0, rects))
+        # "v": vertical at column ca from ra to rb (excluded, the corner), then horizontal at row rb from ca to cb
+        lo_v, hi_v = self._vertical_rows(RB, RA)
+        v = (self._leg_costs(CA, lo_v, hi_v, 0, rects)
+             + self._leg_costs(RB, np.minimum(CA, CB), np.maximum(CA, CB), 1, rects))
+        horizontal_first = h <= v
+        return np.where(horizontal_first, h, v) / self.side, horizontal_first
+
+    def paths(self, a, b, horizontal_first):
+        """
+        The manhattan paths of costs() between points a[i] and b[i] (pairs, (n, 2) each): (n, 3, 2) float32 relative
+        x, y of the start, the corner and the end
+        """
+        a = np.asarray(a, dtype=np.float64).reshape(-1, 2)
+        b = np.asarray(b, dtype=np.float64).reshape(-1, 2)
+        hf = np.asarray(horizontal_first, dtype=bool).reshape(-1, 1)
+        corner = np.where(hf, np.stack([b[:, 0], a[:, 1]], 1), np.stack([a[:, 0], b[:, 1]], 1))
+        return np.stack([a, corner, b], axis=1).astype(np.float32)
+
+    def summary(self):
+        return {"used": True, "thickness": self.thickness, "band_pixels": self.band,
+                "shape": list(self.shape)}
 
 
 def box_centroids(boxes):
@@ -687,9 +785,14 @@ def box_centroids(boxes):
     return np.array([[b["x"] + b["w"] / 2, b["y"] + b["h"] / 2] for b in boxes], dtype=np.float64).reshape(-1, 2)
 
 
-def uses_mcp_distance(weights=None):
-    """Whether fit_unary() with these weights adds the minimum cost path distance (weights["mcp"] > 0)"""
-    return {**DEFAULT_KNN_WEIGHTS, **(weights or {})}.get("mcp", 0) > 0
+def box_xywh(boxes):
+    """(n, 4) relative x, y, w, h of box dicts"""
+    return np.array([[b["x"], b["y"], b["w"], b["h"]] for b in boxes], dtype=np.float64).reshape(-1, 4)
+
+
+def uses_ink_crossing(weights=None):
+    """Whether fit_unary() with these weights adds the ink crossing cost (weights["ink"] > 0)"""
+    return {**DEFAULT_KNN_WEIGHTS, **(weights or {})}.get("ink", 0) > 0
 
 
 def uses_content_feature(pooled_training_annotations, weights=None):
@@ -707,7 +810,7 @@ def training_blank_form(pooled_training_annotations, weights=None, extra_images=
     single training page and no extra images, the page is its own blank form, and the new ink of its boxes is 0 (see
     blank_form()).
     """
-    if not (uses_content_feature(pooled_training_annotations, weights) or uses_mcp_distance(weights)):
+    if not (uses_content_feature(pooled_training_annotations, weights) or uses_ink_crossing(weights)):
         return None
     return blank_form([ann.get("image") for ann in pooled_training_annotations] + list(extra_images or []))
 
@@ -863,8 +966,8 @@ class ContentModel:
 
 
 def unary_potential(test_annotation, pooled_training_annotations, k=3, weights=None, smoothing=0.01,
-                    label_balance=0.0, blank=None, content_regression=None, mcp_max_side=MCP_MAX_SIDE,
-                    mcp_ink_cost=MCP_INK_COST):
+                    label_balance=0.0, blank=None, content_regression=None,
+                    ink_thickness=INK_PATH_THICKNESS):
     """
     Calculate unary potential for different possible labels of bounding boxes in test_annotation based on k-NN to the training annotation
 
@@ -880,9 +983,8 @@ def unary_potential(test_annotation, pooled_training_annotations, k=3, weights=N
                         (ContentRegression.from_training_data() of their content_training_data()), shared instead of
                         the logistic regression fitted on these training pages alone. None (default): fitted on these
                         pages. The inputs are computed in the frame of these pages either way.
-    k-NN distance: the manhattan distance of the weighted features plus weights["mcp"] times the minimum cost path
-    distance between the box centroids over the blank form (mcp_cost_image(blank, mcp_max_side, mcp_ink_cost),
-    mcp_distances()), if weights["mcp"] > 0 and there is a blank form.
+    k-NN distance: the manhattan distance of the weighted features plus weights["ink"] times the ink crossing cost of
+    the manhattan path between the box centroids over the blank form (InkCrossing(blank, ink_thickness)), if weights["ink"] > 0 and there is a blank form.
     label_balance: optional inverse class size weighting of the neighbour votes (see class_balance_weights()).
                    0 (default) is plain inverse distance k-NN. With label_balance > 0 every neighbour's vote is also
                    multiplied by (size of its label) ** -label_balance, so that the dominant BACKGROUND_LABEL (and
@@ -892,7 +994,7 @@ def unary_potential(test_annotation, pooled_training_annotations, k=3, weights=N
     """
     return fit_unary(pooled_training_annotations, k=k, weights=weights, smoothing=smoothing,
                      label_balance=label_balance, blank=blank, content_regression=content_regression,
-                     mcp_max_side=mcp_max_side, mcp_ink_cost=mcp_ink_cost)(test_annotation)
+                     ink_thickness=ink_thickness)(test_annotation)
 
 
 def fit_unary(pooled_training_annotations, **kwargs):
@@ -908,7 +1010,7 @@ class UnaryModel:
     """Fitted unary potential, see fit_unary()"""
 
     def __init__(self, pooled_training_annotations, k=3, weights=None, smoothing=0.01, label_balance=0.0,
-                 blank=None, content_regression=None, mcp_max_side=MCP_MAX_SIDE, mcp_ink_cost=MCP_INK_COST):
+                 blank=None, content_regression=None, ink_thickness=INK_PATH_THICKNESS):
         if label_balance < 0:
             raise ValueError(f"label_balance must be >= 0, got {label_balance}")
         unknown = set(weights or {}) - set(DEFAULT_KNN_WEIGHTS)
@@ -929,7 +1031,7 @@ class UnaryModel:
                              "x": float(box["x"]), "y": float(box["y"]), "w": float(box["w"]), "h": float(box["h"])}
                             for ann in pooled_training_annotations for box in ann["boxes"]]
         self.use_written_content, self.content = False, None
-        self.use_mcp, self.mcp_cost, self.mcp_max_side, self.mcp_ink_cost = False, None, mcp_max_side, mcp_ink_cost
+        self.use_ink, self.ink = False, None
         if not train:
             self.nn = None
             self.train_feats = np.zeros((0, len(GEOMETRY_FEATURES)))
@@ -945,7 +1047,7 @@ class UnaryModel:
         # the k-NN feature (see ContentModel). With content_regression (a ContentRegression fitted on the training boxes
         # of every template component) that regression is used instead of fitting one on these pages
         self.use_written_content = uses_content_feature(pooled_training_annotations, weights)
-        if blank is None and (self.use_written_content or uses_mcp_distance(weights)):
+        if blank is None and (self.use_written_content or uses_ink_crossing(weights)):
             blank = training_blank_form(pooled_training_annotations, weights)
         if self.use_written_content:
             self.landmark_scale = landmark_scale(pooled_training_annotations)
@@ -959,12 +1061,12 @@ class UnaryModel:
         train_feats = np.hstack([self._geometry(train), train_written])
         self.train_feats = train_feats
 
-        # minimum cost path distance over the blank form: the cost image and the pixels of the training box centroids
-        # (the distances are computed from the test box centroids, see _mcp_kneighbors())
-        self.use_mcp = uses_mcp_distance(weights) and blank is not None
-        if self.use_mcp:
-            self.mcp_cost = mcp_cost_image(blank, mcp_max_side, mcp_ink_cost)
-            self.train_mcp_pixels = mcp_grid_index(box_centroids([b for _, b in train]), self.mcp_cost.shape)
+        # ink crossing cost of the manhattan paths between the box centroids over the blank form
+        self.use_ink = uses_ink_crossing(weights) and blank is not None
+        if self.use_ink:
+            self.ink = InkCrossing(blank, ink_thickness)
+            self.train_centroids = box_centroids([b for _, b in train])
+            self.train_xywh = box_xywh([b for _, b in train])
 
         # k-NN vote: every neighbour votes for its label with its inverse distance, times the class weight of its
         # label. The vote is done here rather than in KNeighborsClassifier so that each weight is tied to its
@@ -972,44 +1074,28 @@ class UnaryModel:
         label_index = {label: a for a, label in enumerate(labels)}
         self.train_label_index = np.array([label_index[label] for label in train_labels])
         self.train_weight = class_balance_weights(train_labels, labels, label_balance)[self.train_label_index]
-        # manhattan k-NN of the features; with the mcp term, _mcp_kneighbors() finds the neighbours instead
-        self.nn = NearestNeighbors(n_neighbors=min(k, len(train)), metric="manhattan").fit(train_feats)
+        # precomputed distances (manhattan of the features plus the weighted ink crossing cost, see _distances()) of
+        # the test boxes to the training boxes are given to kneighbors(). With metric="precomputed" the fitted matrix
+        # only sets the number of training boxes (the queries are rows of test-to-training distances), so it is the
+        # sparse graph of the zero self-distances rather than the dense n_train x n_train matrix
+        n_train = len(train)
+        self_distances = sparse.csr_matrix((np.zeros(n_train), (np.arange(n_train), np.arange(n_train))),
+                                           shape=(n_train, n_train))
+        self.nn = NearestNeighbors(n_neighbors=min(k, n_train), metric="precomputed").fit(self_distances)
 
-    def _mcp_kneighbors(self, feats, boxes, paths=False):
+    def _distances(self, feats, boxes=None):
         """
-        k nearest training boxes by manhattan distance of the weighted features plus weights["mcp"] times the minimum
-        cost path distance between the centroids. One MCP_Geometric run per distinct pixel of the test centroids gives
-        the distances to every training centroid; the top k is taken while that run's traceback is available, so
-        that the paths to the neighbours can be returned too.
-        Returns (dist, neighbours, mcp, paths): dist, neighbours and mcp of shape (n_boxes, k), mcp the unweighted
-        minimum cost path distances of the neighbours, and paths per box a list of the k paths (mcp_path(), relative
-        x, y from the box centroid to the neighbour's) if paths, else None.
+        (D, ink, horizontal_first), each (n_boxes, n_train): the k-NN distance D, the manhattan distance of the
+        weighted features plus weights["ink"] times the unweighted ink crossing cost ink of the manhattan path between
+        the box centroids, outside the two boxes (InkCrossing.costs(); ink and horizontal_first are None without the
+        ink term)
         """
-        n, n_nb = len(boxes), min(self.k, self.n_train)
-        manhattan = cdist(feats, self.train_feats, metric="cityblock")
-        shape = self.mcp_cost.shape
-        side = max(shape[:2])
-        tr, tc = self.train_mcp_pixels
-        rows, cols = mcp_grid_index(box_centroids(boxes), shape)
-        pixels, inverse = np.unique(rows * shape[1] + cols, return_inverse=True)
-        inverse = inverse.reshape(-1)
-        order = np.argsort(inverse, kind="stable")
-        starts = np.searchsorted(inverse[order], np.arange(len(pixels) + 1))
-        dist = np.zeros((n, n_nb))
-        neighbours = np.zeros((n, n_nb), dtype=np.int64)
-        mcp_d = np.zeros((n, n_nb))
-        out_paths = [None] * n if paths else None
-        mcp = MCP_Geometric(self.mcp_cost)
-        for u, pixel in enumerate(pixels):
-            costs, _ = mcp.find_costs([(int(pixel // shape[1]), int(pixel % shape[1]))])
-            g = costs[tr, tc] / side
-            for i in order[starts[u]:starts[u + 1]]:
-                D = manhattan[i] + self.weights["mcp"] * g
-                nb = np.argsort(D, kind="stable")[:n_nb]
-                neighbours[i], dist[i], mcp_d[i] = nb, D[nb], g[nb]
-                if paths:
-                    out_paths[i] = [mcp_path(mcp, (tr[j], tc[j]), shape) for j in nb]
-        return dist, neighbours, mcp_d, out_paths
+        D = cdist(feats, self.train_feats, metric="cityblock")
+        if not self.use_ink:
+            return D, None, None
+        ink, horizontal_first = self.ink.costs(box_centroids(boxes), self.train_centroids, box_xywh(boxes),
+                                               self.train_xywh)
+        return D + self.weights["ink"] * ink, ink, horizontal_first
 
     def _geometry(self, boxes):
         w = self.weights
@@ -1049,29 +1135,28 @@ class UnaryModel:
                 "weights": dict(self.weights), "boxes": self.train_boxes, "features": self.train_feats,
                 "landmark_scale": getattr(self, "landmark_scale", None),
                 "ink_prior_area": getattr(self, "ink_prior_area", None),
-                "mcp": {"used": self.use_mcp, "max_side": self.mcp_max_side, "ink_cost": self.mcp_ink_cost,
-                        "shape": None if self.mcp_cost is None else list(self.mcp_cost.shape[:2])},
+                "ink": self.ink.summary() if self.use_ink else {"used": False},
                 "content_model": self.content.summary() if self.content is not None else None}
 
     def __call__(self, test_annotation):
-        details = self.explain(test_annotation, mcp_paths=False)
+        details = self.explain(test_annotation, ink_paths=False)
         return details["U"], details["labels"]
 
-    def explain(self, test_annotation, mcp_paths=True):
+    def explain(self, test_annotation, ink_paths=True):
         """
         The unary potential with everything it was computed from:
           "U", "labels": as __call__() (log probabilities, shape (n_boxes, n_labels))
           "features": (n_boxes, n_features) weighted k-NN features of the test boxes (see feature_names(),
                       feature_scales())
           "neighbours": (n_boxes, n_neighbours) indices of the nearest training boxes (rows of train_feats and
-                        train_boxes), sorted by distance, "distances": their distances (manhattan + mcp term), "votes": their votes
+                        train_boxes), sorted by distance, "distances": their distances (manhattan + ink term), "votes": their votes
                         (inverse distance times class weight, before normalization)
-          "mcp_distances": (n_boxes, n_neighbours) unweighted minimum cost path distances of the neighbours
-                           (relative to the longer page side; the distance has weights["mcp"] times them), None
-                           without the mcp term
-          "mcp_paths": per box, the minimum cost paths to its neighbours ((m, 2) float32 relative x, y in the frame
-                       of the training pages, from the box centroid to the neighbour's), if mcp_paths and the mcp
-                       term is used, else None
+          "ink_costs": (n_boxes, n_neighbours) unweighted ink crossing costs of the manhattan paths to the neighbours,
+                       outside the two boxes (relative to the longer page side; the distance has weights["ink"] times
+                       them), None without the ink term
+          "ink_paths": (n_boxes, n_neighbours, 3, 2) float32 the cheaper manhattan path to every neighbour (relative
+                       x, y in the frame of the training pages of the box centroid, the corner and the neighbour's
+                       centroid), if ink_paths and the ink term is used, else None
         """
         labels = self.labels
         test = [(test_annotation["image"], box) for box in test_annotation["boxes"]]
@@ -1080,8 +1165,8 @@ class UnaryModel:
             return {"U": np.zeros((0, len(labels))), "labels": labels,
                     "features": np.zeros((0, len(self.feature_names()))),
                     "neighbours": np.zeros((0, n_nb), dtype=np.int64), "distances": np.zeros((0, n_nb)),
-                    "votes": np.zeros((0, n_nb)), "mcp_distances": np.zeros((0, n_nb)) if self.use_mcp else None,
-                    "mcp_paths": [] if self.use_mcp and mcp_paths else None}
+                    "votes": np.zeros((0, n_nb)), "ink_costs": np.zeros((0, n_nb)) if self.use_ink else None,
+                    "ink_paths": np.zeros((0, n_nb, 3, 2), np.float32) if self.use_ink and ink_paths else None}
         if self.nn is None:
             raise ValueError("no training boxes")
         if self.use_written_content:
@@ -1090,13 +1175,18 @@ class UnaryModel:
             test_written = np.zeros((len(test), 0))
         test_feats = np.hstack([self._geometry(test), test_written])
 
-        # shape (n_test, n_neighbours), sorted by distance
-        if self.use_mcp:
-            dist, neighbours, mcp_d, paths = self._mcp_kneighbors(test_feats, [box for _, box in test],
-                                                                  paths=mcp_paths)
-        else:
-            dist, neighbours = self.nn.kneighbors(test_feats)
-            mcp_d, paths = None, None
+        test_boxes = [box for _, box in test]
+        D, ink, horizontal_first = self._distances(test_feats, test_boxes if self.use_ink else None)
+        dist, neighbours = self.nn.kneighbors(D)  # shape (n_test, n_neighbours), sorted by distance
+        ink_costs, paths = None, None
+        if self.use_ink:
+            rows = np.arange(len(test))[:, None]
+            ink_costs = ink[rows, neighbours]
+            if ink_paths:
+                n_nb = neighbours.shape[1]
+                paths = self.ink.paths(np.repeat(box_centroids(test_boxes), n_nb, axis=0),
+                                       self.train_centroids[neighbours.ravel()],
+                                       horizontal_first[rows, neighbours].ravel()).reshape(len(test), n_nb, 3, 2)
 
         # inverse distance as in KNeighborsClassifier(weights="distance"): if a query has zero distance neighbours
         # (exact matches), only they vote, with equal weight
@@ -1115,4 +1205,4 @@ class UnaryModel:
         # smoothing keeps labels without neighbours possible (finite log probability)
         U = (U + self.smoothing) / (1 + len(labels) * self.smoothing)
         return {"U": np.log(U), "labels": labels, "features": test_feats, "neighbours": neighbours,
-                "distances": dist, "votes": vote, "mcp_distances": mcp_d, "mcp_paths": paths}
+                "distances": dist, "votes": vote, "ink_costs": ink_costs, "ink_paths": paths}
