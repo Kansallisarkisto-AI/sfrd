@@ -43,7 +43,7 @@ BACKGROUND_LABEL = "background"
 # interaction. In 0..1, with a large weight, so that printed template text and written
 # content are far apart in the k-NN whatever their positions. The feature is only used when every training annotation
 # has "landmarks". The key keeps its old name so that --landmark_weight and saved feature tables still work.
-DEFAULT_KNN_WEIGHTS = {"cx": 1.0, "cy": 1.0, "landmarks": 1.0}
+DEFAULT_KNN_WEIGHTS = {"cx": 1.0, "cy": 1.0, "landmarks": 3.0}
 
 # geometry columns of the k-NN features, in order (see UnaryModel._geometry())
 GEOMETRY_FEATURES = ("cx", "cy")
