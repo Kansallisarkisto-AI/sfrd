@@ -23,7 +23,8 @@ from .potentials import unary_potential
 def merge_boxes(boxes):
     """
     One unit from consecutive OCR units: union box, concatenated text and segments, "glued" of the last unit.
-    "tokens" lists the units it was made from (their own "tokens" if they were already merged).
+    "tokens" lists the units it was made from (their own "tokens" if they were already merged). "line": the OCR text
+    line of the units if they share one (glued runs never cross lines), else None.
     """
     x0 = min(box["x"] for box in boxes)
     y0 = min(box["y"] for box in boxes)
@@ -36,6 +37,9 @@ def merge_boxes(boxes):
               "tokens": [token for box in boxes for token in box.get("tokens", [box])]}
     if "label" in boxes[0]:
         merged["label"] = boxes[0]["label"]
+    lines = {box.get("line") for box in boxes}
+    if any("line" in box for box in boxes):
+        merged["line"] = lines.pop() if len(lines) == 1 else None
     return merged
 
 

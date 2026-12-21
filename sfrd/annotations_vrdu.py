@@ -12,7 +12,8 @@
 # A line item holds its units in canonical field order (the order of meta.json), and in OCR order inside a field.
 # Tokens of unrepeated fields (e.g. advertiser) are background, since they are not line item fields.
 # "glued" is True for a unit with no whitespace before the next unit of the same OCR line (see
-# sfrd.lineitems.preprocessing for gluing sub-tokens into words).
+# sfrd.lineitems.preprocessing for gluing sub-tokens into words). "line" is the index of the unit's OCR text line on
+# the page (-1 for none), used to measure the content feature of the unary potential per line.
 # "line_item_texts" is the ground truth for scoring: the annotated text of every field of every line item with
 # fields on the page (stripped of surrounding whitespace), as given in the VRDU annotations.
 #
@@ -53,7 +54,9 @@ def line_item_fields(dataset_dir):
 def ocr_boxes(ocr_page, unit="tokens"):
     """
     Unlabeled boxes of the OCR units (tokens | lines | paragraphs | blocks) of one VRDU OCR page, no annotations used.
-    Each box has "glued": True if its text has no trailing whitespace and the next unit is on the same OCR line.
+    Each box has "glued": True if its text has no trailing whitespace and the next unit is on the same OCR line, and
+    "line": the index of its OCR text line on the page (-1 if it starts in no line), e.g. for measuring the content
+    feature of the unary potential per line (sfrd.lineitems.potentials.content_boxes()).
     """
     line_starts, line_ends = [], []
     for line in sorted((line["segments"][0][0], line["segments"][-1][1]) for line in ocr_page.get("lines", [])
@@ -76,6 +79,7 @@ def ocr_boxes(ocr_page, unit="tokens"):
     for k, box in enumerate(boxes):
         box["glued"] = (not box["text"][-1].isspace() and k + 1 < len(boxes)
                         and lines[k] >= 0 and lines[k] == lines[k + 1])
+        box["line"] = lines[k]
     return boxes
 
 

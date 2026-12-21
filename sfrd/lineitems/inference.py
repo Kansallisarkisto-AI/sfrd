@@ -13,7 +13,8 @@ import numpy as np
 
 from .optimization import fit_model
 from .postprocessing import drop_small_line_items
-from .potentials import (BACKGROUND_LABEL, allowed_pairs, content_training_data, field_presence_penalties,
+from .potentials import (BACKGROUND_LABEL, DEFAULT_CONTENT_LEVEL, allowed_pairs, content_training_data,
+                         field_presence_penalties,
                          field_skip_penalties, fit_pairwise, fit_unary, min_line_item_fields, pairwise_potential,
                          training_blank_form, unary_potential)
 from .preprocessing import glue_test_annotation, glue_training_page
@@ -42,6 +43,8 @@ class PreparedTraining:
     by the token and the unit level unary models. blank_images: unlabeled pages of the template in the frame of the
     training pages, added to the blank form (training_blank_form(extra_images=...)), e.g. aligned test pages when
     there is a single training page.
+    unary_kwargs go to fit_unary() (both levels), e.g. content_level="line" | "unit", the level of analysis of the
+    content feature (potentials.content_boxes(); the units need "line" for line level).
     single_item_labels: labels with at most one line item per page (fit_model(single_item_labels=...)), e.g. the
     standard field line item of the VRDU standarditem mode. None: no limit.
     content_regressions: {"token": ContentRegression, "unit": ContentRegression} logistic regressions of the content
@@ -78,7 +81,8 @@ class PreparedTraining:
                 skip_prior_weight, per_field=per_field_skip)
 
 
-def prepared_content_training_data(train_pages, glue=True, blank_images=None, weights=None, blank=None):
+def prepared_content_training_data(train_pages, glue=True, blank_images=None, weights=None, blank=None,
+                                   content_level=DEFAULT_CONTENT_LEVEL):
     """
     The training rows of the content logistic regressions that PreparedTraining(train_pages, glue=glue,
     blank_images=blank_images, weights=weights) fits: {"token": (X, y), "unit": (X, y)} (content_training_data() of
@@ -86,6 +90,8 @@ def prepared_content_training_data(train_pages, glue=True, blank_images=None, we
     None when the content feature is not used. Stacked over template components, they fit regressions shared by all
     of them (ContentRegression.from_training_data(), PreparedTraining(content_regressions=...)).
     blank: the blank form, if already computed (else from the training pages and blank_images).
+    content_level: level of analysis of the content feature, "line" or "unit" (potentials.content_boxes()); must be
+    the content_level of the PreparedTraining that uses the regressions (an unary_kwargs entry there).
     """
     if not train_pages:
         return {"token": None, "unit": None} if glue else {"unit": None}
@@ -93,9 +99,9 @@ def prepared_content_training_data(train_pages, glue=True, blank_images=None, we
         blank = training_blank_form(train_pages, weights, extra_images=blank_images)
     out = {}
     if glue:
-        out["token"] = content_training_data(train_pages, weights, blank)
+        out["token"] = content_training_data(train_pages, weights, blank, content_level)
     unit_pages = [glue_training_page(page) for page in train_pages] if glue else train_pages
-    out["unit"] = content_training_data(unit_pages, weights, blank)
+    out["unit"] = content_training_data(unit_pages, weights, blank, content_level)
     return out
 
 

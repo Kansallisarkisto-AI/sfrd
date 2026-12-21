@@ -45,6 +45,8 @@ BACKGROUND_LABEL = "background"
 # interaction. In 0..1, with a large weight, so that printed template text and written
 # content are far apart in the k-NN whatever their positions. The feature is only used when every training annotation
 # has "landmarks". Called written_content (formerly the "landmarks" key and --landmark_weight).
+# By default the density and the new ink are measured on the OCR text line of the box, and every box on the line gets
+# the line's probability (see CONTENT_LEVELS, content_boxes()).
 # ink: multiplier of the ink crossing cost (see InkCrossing) of the manhattan path between the box centroids over the
 # blank form, outside the two boxes, added to the manhattan distance of the other (weighted) features: the length of
 # the path that runs over template ink (ruled lines, printed text), relative to the longer page side. With weight w
@@ -756,12 +758,13 @@ def new_ink_fraction(image, boxes, blank, threshold=INK_THRESHOLD, prior_area=0.
     return count / (area + prior_area * H * W)
 
 
-def ink_prior_area(pooled_training_annotations, percentile=INK_PRIOR_PERCENTILE):
+def ink_prior_area(pooled_training_annotations, percentile=INK_PRIOR_PERCENTILE, level=DEFAULT_CONTENT_LEVEL):
     """
     Prior area of new_ink_fraction() for a template component: the percentile of the areas (w * h, relative to the
-    page area) of its training boxes, 0 if it has none
+    page area) of its training analysis boxes (the lines or the units, see content_boxes()), 0 if it has none
     """
-    areas = [float(box["w"]) * float(box["h"]) for ann in pooled_training_annotations for box in ann["boxes"]]
+    areas = [float(box["w"]) * float(box["h"]) for ann in pooled_training_annotations
+             for box in content_boxes(ann["boxes"], level)[0]]
     return float(np.percentile(areas, percentile)) if areas else 0.0
 
 
@@ -943,13 +946,15 @@ def training_blank_form(pooled_training_annotations, weights=None, extra_images=
     return blank_form([ann.get("image") for ann in pooled_training_annotations] + list(extra_images or []))
 
 
-def landmark_scale(pooled_training_annotations):
+def landmark_scale(pooled_training_annotations, level=DEFAULT_CONTENT_LEVEL):
     """
-    Landmark density scale of the content feature: the LANDMARK_SCALE_PERCENTILE of the training boxes' densities
-    (landmark_density()), or their largest density if that percentile is 0 (most training boxes have no landmark),
-    or 1 if every density is 0. The scaled density is clipped to 0..1 (see content_inputs()).
+    Landmark density scale of the content feature: the LANDMARK_SCALE_PERCENTILE of the densities (landmark_density())
+    of the training analysis boxes (the lines or the units, see content_boxes()), or their largest density if that
+    percentile is 0 (most of them have no landmark), or 1 if every density is 0. The scaled density is clipped to
+    0..1 (see content_inputs()).
     """
-    train_density = np.concatenate([landmark_density(ann) for ann in pooled_training_annotations])
+    train_density = np.concatenate([landmark_density(_content_annotation(ann, level)[0])
+                                    for ann in pooled_training_annotations])
     scale = float(np.percentile(train_density, LANDMARK_SCALE_PERCENTILE)) if len(train_density) else 0.0
     if scale <= 0:
         scale = float(train_density.max()) if len(train_density) else 0.0
@@ -958,21 +963,74 @@ def landmark_scale(pooled_training_annotations):
 
 CONTENT_FEATURE_NAMES = ["density", "new_ink", "density_x_new_ink"]
 
+# level of analysis of the content feature (see content_boxes()): "line" computes the landmark density and the new ink
+# of every OCR text line (the union box of the units with the same box["line"]) and gives the result to each unit on
+# the line, "unit" computes them on each unit's own box. Small units (a lone "/", a short word) have few pixels and
+# landmarks, so their inputs are unstable; a line is large enough to tell print from writing. Units without a line
+# ("line" missing, None or negative) are a line of their own.
+CONTENT_LEVELS = ("line", "unit")
+DEFAULT_CONTENT_LEVEL = "line"
 
-def content_inputs(annotation, landmark_scale, blank, prior_area=0.0):
+
+def _check_content_level(level):
+    if level not in CONTENT_LEVELS:
+        raise ValueError(f"unknown content level {level!r}, use one of {CONTENT_LEVELS}")
+
+
+def content_boxes(boxes, level=DEFAULT_CONTENT_LEVEL):
+    """
+    The boxes on which the content feature is analysed, and the analysis box of every box:
+    (analysis boxes as {"x", "y", "w", "h"} dicts, (n_boxes,) int index of each box's analysis box).
+    level "unit": the boxes themselves. level "line": one box per OCR text line, the union of the boxes with the same
+    box["line"] (boxes without a line, i.e. "line" missing, None or negative, are a line of their own), in order of
+    first appearance.
+    """
+    _check_content_level(level)
+    if level == "unit":
+        return list(boxes), np.arange(len(boxes))
+    groups, index, of_box = [], {}, np.zeros(len(boxes), dtype=np.int64)
+    for i, box in enumerate(boxes):
+        line = box.get("line")
+        key = ("line", line) if line is not None and line >= 0 else ("box", i)
+        if key not in index:
+            index[key] = len(groups)
+            groups.append([])
+        groups[index[key]].append(box)
+        of_box[i] = index[key]
+    union = []
+    for group in groups:
+        x0 = min(b["x"] for b in group)
+        y0 = min(b["y"] for b in group)
+        x1 = max(b["x"] + b["w"] for b in group)
+        y1 = max(b["y"] + b["h"] for b in group)
+        union.append({"x": x0, "y": y0, "w": x1 - x0, "h": y1 - y0})
+    return union, of_box
+
+
+def _content_annotation(annotation, level):
+    """The annotation with its analysis boxes (content_boxes()) as "boxes", and the analysis box of every box"""
+    boxes, of_box = content_boxes(annotation["boxes"], level)
+    return {**annotation, "boxes": boxes}, of_box
+
+
+def content_inputs(annotation, landmark_scale, blank, prior_area=0.0, level=DEFAULT_CONTENT_LEVEL):
     """
     (n_boxes, 3) inputs of the content logistic regression of the boxes of an annotation (needs "landmarks"), in the
     frame of one template component: [d, i, d * i] with d = landmark density / landmark_scale clipped to 0..1 and
     i = new ink fraction against the blank form of the component, with the prior area of the component
-    (new_ink_fraction(), ink_prior_area(), see ContentModel)
+    (new_ink_fraction(), ink_prior_area(), see ContentModel).
+    level: where d and i are measured (see content_boxes()): "line" (default) on the OCR text line of each box, every
+    box on a line getting the line's inputs; "unit" on each box itself. landmark_scale and prior_area must come from
+    the same level.
     """
-    density = landmark_density(annotation)
+    analysis, of_box = _content_annotation(annotation, level)
+    density = landmark_density(analysis)
     if density is None:
         raise ValueError("the unary model uses landmark counts (the training pages have \"landmarks\"), "
                          "but the test annotation has no \"landmarks\"")
     d = np.minimum(density / landmark_scale, 1.0)
-    i = new_ink_fraction(annotation["image"], annotation["boxes"], blank, prior_area=prior_area)
-    return np.stack([d, i, d * i], axis=1)
+    i = new_ink_fraction(analysis["image"], analysis["boxes"], blank, prior_area=prior_area)
+    return np.stack([d, i, d * i], axis=1)[of_box].reshape(-1, len(CONTENT_FEATURE_NAMES))
 
 
 def content_labels(pooled_training_annotations):
@@ -981,7 +1039,7 @@ def content_labels(pooled_training_annotations):
                     dtype=bool)
 
 
-def content_training_data(pooled_training_annotations, weights=None, blank=None):
+def content_training_data(pooled_training_annotations, weights=None, blank=None, content_level=DEFAULT_CONTENT_LEVEL):
     """
     (X, y) training rows of the content logistic regression of one template component (content_inputs() of its
     training boxes in its own frame, with its own landmark scale, blank form and ink prior area, and
@@ -989,14 +1047,16 @@ def content_training_data(pooled_training_annotations, weights=None, blank=None)
     one ContentRegression on several components (see UnaryModel(content_regression=...)). None if fit_unary() with
     these weights does not use the content feature on these pages (see uses_content_feature()).
     blank: the blank form (training_blank_form()), if already computed.
+    content_level: level of analysis of the inputs, "line" or "unit" (see content_boxes()). Every box is still one row
+    (with its own label), so with "line" the boxes of one line share their inputs.
     """
     if not uses_content_feature(pooled_training_annotations, weights):
         return None
-    scale = landmark_scale(pooled_training_annotations)
+    scale = landmark_scale(pooled_training_annotations, content_level)
     if blank is None:
         blank = training_blank_form(pooled_training_annotations, weights)
-    prior = ink_prior_area(pooled_training_annotations)
-    X = np.vstack([content_inputs(ann, scale, blank, prior) for ann in pooled_training_annotations])
+    prior = ink_prior_area(pooled_training_annotations, level=content_level)
+    X = np.vstack([content_inputs(ann, scale, blank, prior, content_level) for ann in pooled_training_annotations])
     return X, content_labels(pooled_training_annotations)
 
 
@@ -1065,9 +1125,11 @@ class ContentModel:
     """
 
     def __init__(self, pooled_training_annotations, landmark_scale, blank=None, C=1.0, regression=None,
-                 prior_area=None):
+                 prior_area=None, level=DEFAULT_CONTENT_LEVEL):
+        _check_content_level(level)
+        self.level = level
         self.landmark_scale = landmark_scale
-        self.prior_area = ink_prior_area(pooled_training_annotations) if prior_area is None else prior_area
+        self.prior_area = ink_prior_area(pooled_training_annotations, level=level) if prior_area is None else prior_area
         if blank is None:
             blank = blank_form([ann["image"] for ann in pooled_training_annotations])
         self.blank = blank
@@ -1080,8 +1142,9 @@ class ContentModel:
         self.train_inputs = X
 
     def inputs(self, annotation):
-        """(n_boxes, n_inputs) logistic regression inputs of the boxes of an annotation (needs "landmarks")"""
-        return content_inputs(annotation, self.landmark_scale, self.blank, self.prior_area)
+        """(n_boxes, n_inputs) logistic regression inputs of the boxes of an annotation (needs "landmarks"), measured at
+        self.level (see content_boxes())"""
+        return content_inputs(annotation, self.landmark_scale, self.blank, self.prior_area, self.level)
 
     def probability(self, X):
         """P(not background) of rows of inputs()"""
@@ -1090,12 +1153,12 @@ class ContentModel:
     def summary(self):
         """Inputs, coefficients and intercept (None for a constant model), for inspection; "shared": whether the
         regression is shared by several template components (fitted on all of them) rather than fitted on this one"""
-        return {**self.regression.summary(), "shared": self.shared}
+        return {**self.regression.summary(), "shared": self.shared, "level": self.level}
 
 
 def unary_potential(test_annotation, pooled_training_annotations, k=3, weights=None, smoothing=0.01,
                     label_balance=0.0, blank=None, content_regression=None,
-                    ink_thickness=INK_PATH_THICKNESS):
+                    ink_thickness=INK_PATH_THICKNESS, content_level=DEFAULT_CONTENT_LEVEL):
     """
     Calculate unary potential for different possible labels of bounding boxes in test_annotation based on k-NN to the training annotation
 
@@ -1111,6 +1174,9 @@ def unary_potential(test_annotation, pooled_training_annotations, k=3, weights=N
                         (ContentRegression.from_training_data() of their content_training_data()), shared instead of
                         the logistic regression fitted on these training pages alone. None (default): fitted on these
                         pages. The inputs are computed in the frame of these pages either way.
+    content_level: level of analysis of the content feature (see content_boxes()): "line" (default) measures the
+                   landmark density and new ink on each OCR text line and gives the probability of the line to every
+                   unit on it (units need box["line"], else each is a line of its own); "unit" on each unit's box.
     k-NN distance: the manhattan distance of the weighted features plus weights["ink"] times the ink crossing cost of
     the manhattan path between the box centroids over the blank form (InkCrossing(blank, ink_thickness)), if weights["ink"] > 0 and there is a blank form.
     label_balance: optional inverse class size weighting of the neighbour votes (see class_balance_weights()).
@@ -1122,7 +1188,7 @@ def unary_potential(test_annotation, pooled_training_annotations, k=3, weights=N
     """
     return fit_unary(pooled_training_annotations, k=k, weights=weights, smoothing=smoothing,
                      label_balance=label_balance, blank=blank, content_regression=content_regression,
-                     ink_thickness=ink_thickness)(test_annotation)
+                     ink_thickness=ink_thickness, content_level=content_level)(test_annotation)
 
 
 def fit_unary(pooled_training_annotations, **kwargs):
@@ -1138,7 +1204,8 @@ class UnaryModel:
     """Fitted unary potential, see fit_unary()"""
 
     def __init__(self, pooled_training_annotations, k=3, weights=None, smoothing=0.01, label_balance=0.0,
-                 blank=None, content_regression=None, ink_thickness=INK_PATH_THICKNESS):
+                 blank=None, content_regression=None, ink_thickness=INK_PATH_THICKNESS,
+                 content_level=DEFAULT_CONTENT_LEVEL):
         if label_balance < 0:
             raise ValueError(f"label_balance must be >= 0, got {label_balance}")
         unknown = set(weights or {}) - set(DEFAULT_KNN_WEIGHTS)
@@ -1146,6 +1213,8 @@ class UnaryModel:
             raise ValueError(f"unknown k-NN weight keys {sorted(unknown)}, use {sorted(DEFAULT_KNN_WEIGHTS)} "
                              "(the geometry features are the box centroid cx, cy)")
         self.weights = weights = {**DEFAULT_KNN_WEIGHTS, **(weights or {})}
+        _check_content_level(content_level)
+        self.content_level = content_level
         self.labels = labels = label_list(pooled_training_annotations)
         self.smoothing = smoothing
 
@@ -1178,10 +1247,11 @@ class UnaryModel:
         if blank is None and (self.use_written_content or uses_ink_crossing(weights)):
             blank = training_blank_form(pooled_training_annotations, weights)
         if self.use_written_content:
-            self.landmark_scale = landmark_scale(pooled_training_annotations)
-            self.ink_prior_area = ink_prior_area(pooled_training_annotations)
+            self.landmark_scale = landmark_scale(pooled_training_annotations, content_level)
+            self.ink_prior_area = ink_prior_area(pooled_training_annotations, level=content_level)
             self.content = ContentModel(pooled_training_annotations, self.landmark_scale, blank,
-                                        regression=content_regression, prior_area=self.ink_prior_area)
+                                        regression=content_regression, prior_area=self.ink_prior_area,
+                                        level=content_level)
             train_written = self._content_feature(self.content.train_inputs)
         else:
             train_written = np.zeros((len(train), 0))

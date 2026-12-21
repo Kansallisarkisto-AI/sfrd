@@ -134,8 +134,8 @@ from .lineitems.inference import PreparedTraining, label_page_prepared, prepared
 from .lineitems.optimization import (chain_penalties, fields_after, fields_before, fit_model,
                                      skip_penalty_per_field, skipped_fields)
 from .lineitems.postprocessing import drop_small_line_items
-from .lineitems.potentials import (BACKGROUND_LABEL, BLANK_MAX_PAGES, DEFAULT_KNN_WEIGHTS, ContentRegression,
-                                   min_line_item_fields, training_blank_form)
+from .lineitems.potentials import (BACKGROUND_LABEL, BLANK_MAX_PAGES, CONTENT_LEVELS, DEFAULT_CONTENT_LEVEL,
+                                   DEFAULT_KNN_WEIGHTS, ContentRegression, min_line_item_fields, training_blank_form)
 
 MODES = ("standard", "standarditem")
 # --content_model: "global" fits the logistic regression of the unary content feature once per mode and level (token,
@@ -612,6 +612,7 @@ class RootModel:
                            "per_field_skip": options["per_field_skip"],
                            "skip_prior_weight": options["skip_prior_weight"],
                            "weights": content_weights(options),
+                           "content_level": options.get("content_level", DEFAULT_CONTENT_LEVEL),
                            "blank_images": blank_images}
         regressions = options.get("content_regressions") or {}
         pages, alias_field = mode_training_pages(pooled, modes, line_fields, standard_fields)
@@ -780,7 +781,9 @@ class Annotator:
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
             return {mode: prepared_content_training_data(mode_pages, glue=options["glue"], weights=weights,
-                                                         blank=blank)
+                                                         blank=blank,
+                                                         content_level=options.get("content_level",
+                                                                                   DEFAULT_CONTENT_LEVEL))
                     for mode, mode_pages in pages.items()}
 
     def blank_test_images(self, root, root_shape, max_pages=BLANK_MAX_PAGES - 1):
@@ -814,7 +817,8 @@ class Annotator:
         units = []
         for box, (x, y, w, h) in zip(boxes, unit_xywh):
             units.append({"x": x, "y": y, "w": w, "h": h, "text": box["text"], "segments": box["segments"],
-                          "glued": box["glued"], "page": page, "orig": (box["x"], box["y"], box["w"], box["h"])})
+                          "glued": box["glued"], "line": box["line"], "page": page,
+                          "orig": (box["x"], box["y"], box["w"], box["h"])})
         # line of each unit by binary search over the (disjoint) line spans
         members = [[] for _ in ocr_lines]
         if ocr_lines:
@@ -1237,6 +1241,7 @@ def run_split(split_file, dataset_dir, meta, records, args):
                        "per_field_skip": not args.uniform_skip_penalty,
                        "skip_prior_weight": args.skip_prior_weight,
                        "written_content_weight": args.written_content_weight, "ink_weight": args.ink_weight, "save_knn": args.save_knn,
+                       "content_level": args.content_level,
                        "standard_presence": not args.chain_standard_skip,
                        "standard_presence_penalty": args.standard_presence_penalty})
     # --content_model global: one logistic regression of the unary content feature per mode and level, fitted on the
@@ -1313,7 +1318,8 @@ def run_split(split_file, dataset_dir, meta, records, args):
                             "skip_prior_weight": args.skip_prior_weight, "standard_copy": args.standard_copy,
                             "standard_presence": not args.chain_standard_skip,
                             "standard_presence_penalty": args.standard_presence_penalty,
-                            "written_content_weight": args.written_content_weight, "ink_weight": args.ink_weight, "content_model": args.content_model},
+                            "written_content_weight": args.written_content_weight, "ink_weight": args.ink_weight,
+                            "content_model": args.content_model, "content_level": args.content_level},
                    "results": results}
         with open(out_dir / f"{split_name}-{args.eval_set}_predictions.json", "w", encoding="utf-8") as f:
             json.dump(payload, f)
@@ -1416,6 +1422,10 @@ def main():
                         help="weight of the ink crossing cost of the manhattan path between unit centroids over the "
                              "blank form (the length of the path on template ink such as ruled lines, relative to "
                              "the longer page side), added to the manhattan distance of the k-NN features (0 = off)")
+    parser.add_argument("--content_level", choices=CONTENT_LEVELS, default=DEFAULT_CONTENT_LEVEL,
+                        help="level of analysis of the unary content feature: line (default) measures the landmark "
+                             "density and new ink of every OCR text line and gives its probability to each unit on "
+                             "the line; unit measures them on each unit's own box (unstable for small tokens)")
     parser.add_argument("--written_content_weight", "--landmark_weight", dest="written_content_weight", type=float,
                         default=DEFAULT_KNN_WEIGHTS["written_content"],
                         help="k-NN weight of the unary content feature: P(not background) of a logistic regression "
