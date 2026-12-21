@@ -103,7 +103,9 @@ def prune_dominated_edges(edges, U, line_labels, before, after, unary_weight, sk
     Drop edges that are in no optimal solution of fit_model(), so the optimum is unchanged.
 
     Take a solution with edge (p, q, a, b, value) and remove the edge. The objective loses value, and p becomes a
-    chain end (cost skip_penalty * after[a]) and q a chain start (cost skip_penalty * before[b]). If p (or q) has no
+    chain end (cost skip_penalty * after[a]) and q a chain start (cost skip_penalty * before[b]). For an edge inside
+    a field (a == b) q becomes the head of a field of its own, which costs the same before[a] + after[a], and the
+    rest stays feasible (q has no edge to another field, its tails stay attached to it). If p (or q) has no
     edge left it must leave its line item label, and its best label outside line items costs at most
     gain_p = max(0, unary_weight * (U[p, a] - max of U[p] over non line item labels)) (its start and end costs
     disappear, which only helps). So if value + skip_penalty * (after[a] + before[b]) + gain_p + gain_q < -margin,
@@ -150,21 +152,27 @@ def fit_model(unary_potentials, pairwise_potentials, unary_weight=1.0, pairwise_
       and can be given to any number of boxes.
     - BACKGROUND_LABEL: OCR units that belong to no field (added with potential 0 if it is not in labels).
 
-    Line items are chains: every box has at most one outgoing and at most one incoming chosen edge, so a line item
-    a, b, c is linked a -> b -> c and only collects the pairwise reward of consecutive boxes (not of a -> c).
-    Edges go forward in canonical field order (the pairs of pairwise_potentials), and edges between two boxes of
-    the same field (several tokens of one field) only go forward in box order, so chains have no cycles.
-    Line items are the connected components of the chosen edges, so any number of line items (and any number of
-    boxes per field) can be found.
+    Line items are chains of fields: the units of one field are a chain a1 -> a2 -> a3 (edges between two boxes of
+    the same field only go forward in box order, so the head of the field, its first unit a1, is the earliest box),
+    and different fields are linked head to head: a line item a, b, c is linked a1 -> b1 -> c1, with the tails
+    a2, a3, ... hanging off their head. So it only collects the pairwise reward of consecutive fields (not of
+    a1 -> c1), and the potential of an edge between fields is the offset between the first units of the fields,
+    which is how pairwise_offset_distributions() samples it. In the solver: every box has at most one incoming edge
+    and at most one outgoing edge inside its field, and edges between fields leave and enter only heads (boxes with
+    no incoming edge from their own field), at most one of each per head.
+    Edges between fields go forward in canonical field order (the pairs of pairwise_potentials), so there are no
+    cycles. Line items are the connected components of the chosen edges, so any number of line items (and any number
+    of boxes per field) can be found.
     A field can be missing from a line item, at a cost of its skip penalty (0 makes missing fields free):
     - inside the chain: an edge a -> c skips the fields between a and c (see skipped_fields()), so a -> c is only
       chosen when no box fits as b in between
     - at the start: a box that starts a chain (no incoming edge) pays for the fields before its label
       (see fields_before()), e.g. a chain b -> c misses a
     - at the end: a box that ends a chain (no outgoing edge) pays for the fields after its label (see fields_after())
-    So a line item pays the sum of the skip penalties of the line item fields it does not have. Since every box has at
-    most one incoming and one outgoing edge, "starts a chain" is linear: box p has label a and no edge comes into
-    (p, a). All costs are constants per label or label pair, fixed before solving.
+    (chain ends are those of the chain of field heads). So a line item pays the sum of the skip penalties of the line
+    item fields it does not have. "Starts a chain" is linear: box p has label a and no edge comes into (p, a), and
+    "ends a chain" is: p is a head (label a, no edge into it from field a) with no edge out of it to another field.
+    All costs are constants per label or label pair, fixed before solving.
     A line item that is not there at all pays nothing. That suits real line items (their number is not known), but
     not fields that are expected once on the page, such as the standard field line item of the VRDU standarditem
     mode: with chain costs, a page where one standard field is hard to find gets cheaper with all of them as
@@ -200,8 +208,8 @@ def fit_model(unary_potentials, pairwise_potentials, unary_weight=1.0, pairwise_
     are not line item labels (not in pairwise_potentials) are ignored.
     Returns: (label of every box, line items as lists of box indices, total value, which includes minus the presence
     penalties of the missing presence fields), and with return_edges also
-    the chosen edges as a list of (p, q, label_a, label_b) in chain direction (box p comes before box q) and the
-    solver status name ("OPTIMAL" or "FEASIBLE")
+    the chosen edges as a list of (p, q, label_a, label_b) in chain direction (box p comes before box q; between
+    fields p and q are the heads of their fields) and the solver status name ("OPTIMAL" or "FEASIBLE")
     """
     U, labels = unary_potentials
     n = len(U)
@@ -255,9 +263,12 @@ def fit_model(unary_potentials, pairwise_potentials, unary_weight=1.0, pairwise_
         h.setOptionValue("time_limit", float(time_limit))
 
     # every chosen label and edge has a constant value, so the objective is set as the variables' costs:
-    # unary_weight * U of the labels + edge values - (before * starts + after * ends), with
-    # starts = box_labels[p, a] - (edges into (p, a)), ends = box_labels[p, a] - (edges out of (p, a)), both 0 or 1.
-    # A line item label costs the skips at both chain ends, and an edge refunds the end at p and the start at q
+    # unary_weight * U of the labels + edge values - (before * starts + after * ends). Chain ends are those of the
+    # chain of field heads: with head = box_labels[p, a] - self_in (edges into (p, a) from the same field),
+    # starts = head - cross_in, ends = head - cross_out, all 0 or 1. Expanded, a line item label costs
+    # before + after, an edge between fields refunds after[a] at p and before[b] at q, and an edge inside a field
+    # refunds before[a] + after[a] at q (which is not a head). So every edge (p, q, a, b) refunds after[a] + before[b],
+    # as with one plain chain through all units.
     out_edges = {(p, a): [] for p in range(n) for a in line_labels}
     in_edges = {(p, a): [] for p in range(n) for a in line_labels}
     for e, (p, q, a, b, _) in enumerate(edges):
@@ -279,15 +290,25 @@ def fit_model(unary_potentials, pairwise_potentials, unary_weight=1.0, pairwise_
 
     # every box has exactly one label
     h.addConstrs(box_labels.sum(axis=1) == 1)
-    # an edge gives both of its boxes their labels, and a box with a line item label has an edge. Chains: at most one
-    # outgoing and at most one incoming edge per (box, label), and so per box since a box has only one label
+    # an edge gives both of its boxes their labels, and a box with a line item label has an edge. Per (box, label),
+    # and so per box since a box has only one label:
+    # - at most one incoming edge (same field or between fields): self_in + cross_in <= label
+    # - at most one outgoing edge inside the field (a chain of the field's units): self_out <= label
+    # - edges between fields only at the head of a field, head = label - self_in (0 or 1): cross_in <= head is the
+    #   first constraint, cross_out <= head is self_in + cross_out <= label. At most one of each at the head.
     for (p, a), out in out_edges.items():
         if label_ub[p, a]:
-            if out:
-                h.addConstr(h.qsum(edge_vars[out]) <= box_labels[p, a])
-            if in_edges[p, a]:
-                h.addConstr(h.qsum(edge_vars[in_edges[p, a]]) <= box_labels[p, a])
-            h.addConstr(box_labels[p, a] <= h.qsum(edge_vars[out + in_edges[p, a]]))
+            into = in_edges[p, a]
+            self_in = [e for e in into if edges[e][2] == a]  # edges = (p, q, label_a, label_b, value)
+            self_out = [e for e in out if edges[e][3] == a]
+            cross_out = [e for e in out if edges[e][3] != a]
+            if into:
+                h.addConstr(h.qsum(edge_vars[into]) <= box_labels[p, a])
+            if self_out:
+                h.addConstr(h.qsum(edge_vars[self_out]) <= box_labels[p, a])
+            if cross_out:
+                h.addConstr(h.qsum(edge_vars[self_in + cross_out]) <= box_labels[p, a])
+            h.addConstr(box_labels[p, a] <= h.qsum(edge_vars[out + into]))
 
     # at most one line item of the single item labels: at most one chain starts at one of them (a box with the label
     # and no incoming edge into (box, label))

@@ -7,6 +7,9 @@ import sys
 import types
 import zlib
 BIG = bool(int(os.environ.get('BIG', '0')))
+# ORDERED=1: boxes of a page in reading order (top to bottom, left to right), as OCR gives them, instead of shuffled.
+# Units of one field are chained forward in box order, so the head of a field is its earliest box.
+ORDERED = bool(int(os.environ.get('ORDERED', '0')))
 
 import cv2
 import numpy as np
@@ -62,6 +65,8 @@ def synth_page(rng, filename, page_idx, template_shift):
         if y > (0.83 if not BIG else 2.0):
             break
     rng.shuffle(boxes)
+    if ORDERED:
+        boxes.sort(key=lambda box: (round(box["y"] / 0.006), box["x"]))
     return {"filename": filename, "page": page_idx, "boxes": boxes, "line_items": items}
 
 

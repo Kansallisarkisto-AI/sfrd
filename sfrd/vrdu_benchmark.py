@@ -94,7 +94,8 @@
 #                         "log_U" ((n_units, n_labels) float32, columns: the root's "labels"),
 #                         "line_items" (fitted line items, lists of unit indices),
 #                         "edges" ([[p, q, label_a, label_b]] chosen by fit_model(), before small line items are
-#                         dropped), "fit_status", "fit_value"}}}
+#                         dropped; between two fields p and q are the first units (heads) of the fields, inside a
+#                         field consecutive units), "fit_status", "fit_value"}}}
 # The training table also has "pairwise" (None without training line items): {"pairs": [[label_a, label_b]],
 # "params": [{"same" | "null": {"mu", "sigma", "nu": [dx, dy]}}] (Student-t parameters of each pair, so that
 # P[p, q] = sum over both axes of t.logpdf(d; same) - t.logpdf(d; null), d = top left corner of q - that of p, in the

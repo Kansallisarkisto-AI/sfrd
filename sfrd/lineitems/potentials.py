@@ -133,6 +133,20 @@ def pooled_line_items(pooled_training_annotations):
     return [item for ann in pooled_training_annotations for item in ann["line_items"]]
 
 
+def field_heads(item):
+    """
+    The head of every field of a line item: the first box of each label, in the item's order (canonical field order,
+    reading order inside a field), as a list of indices into item. Edges between two different fields of a line item
+    (consecutive or skipping fields) go from the head of one field to the head of the other, see fit_model().
+    """
+    seen, heads = set(), []
+    for i, box in enumerate(item):
+        if box["label"] not in seen:
+            seen.add(box["label"])
+            heads.append(i)
+    return heads
+
+
 def min_line_item_fields(pooled_training_annotations):
     """Smallest number of distinct fields in a training line item (0 if there are no line items)"""
     return min((len({box["label"] for box in item}) for item in pooled_line_items(pooled_training_annotations)),
@@ -259,6 +273,9 @@ def pairwise_offset_distributions(pooled_line_items, min_std=0.005, prior_std=PR
     self-connection prior). .dist is a scipy t, .dist.logpdf(d) gives the log density of each axis for d of
     shape (..., 2).
     (uses canonical order inside line item so pairs are only made in the forward direction, with two for loops, for i in range (0,n): for j in range(i+1,n))
+    Samples of a self-connection pair are all pairs of units of the field (i < j). Samples of a between-fields pair
+    (consecutive or skipped fields) are head to head only: the offset from the first unit of field a to the first
+    unit of field b (see field_heads()), because fit_model() links different fields by their heads.
     Each axis is the posterior predictive of a normal likelihood with a normal-inverse-gamma prior (conjugate-models
     normal() and normal_predictive()). Two separate priors:
       between-fields pairs (label_a != label_b): the variance prior is max(prior_std, min_std) worth prior_weight
@@ -286,9 +303,18 @@ def pairwise_offset_distributions(pooled_line_items, min_std=0.005, prior_std=PR
     for item in pooled_line_items:
         for box in item:  # a self-connection pair for every line item label, with or without samples
             offsets.setdefault((box["label"], box["label"]), [])
+        # self-connections: every pair of units of one field
         for i in range(len(item)):
             for j in range(i + 1, len(item)):
                 a, b = item[i], item[j]
+                if a["label"] == b["label"]:
+                    offsets[(a["label"], b["label"])].append((b["x"] - a["x"], b["y"] - a["y"]))
+        # between fields: head to head only (the first unit of each field, see field_heads()), for consecutive and
+        # skipped fields alike, as fit_model() links fields
+        heads = field_heads(item)
+        for i in range(len(heads)):
+            for j in range(i + 1, len(heads)):
+                a, b = item[heads[i]], item[heads[j]]
                 offsets.setdefault((a["label"], b["label"]), []).append((b["x"] - a["x"], b["y"] - a["y"]))
 
     distributions = {}
@@ -303,6 +329,8 @@ def pairwise_offset_distributions(pooled_line_items, min_std=0.005, prior_std=PR
 def allowed_pairs(pooled_training_annotations):
     """
     Allowed pairs are the pairs in the original pool of line items and all pairs that drop any number of nodes. So similar two for loops, for i in range (0,n): for j in range(i+1,n)
+    Between fields the loops run over the field heads (field_heads()), so the order of two fields is the order of
+    their first units, matching the samples of pairwise_offset_distributions().
 
     Returns: set of (label_a, label_b) where label_a comes before label_b in canonical order (or label_a == label_b).
     The self-connection pair (label, label) is allowed for every label of a training line item, also when the field
@@ -314,9 +342,10 @@ def allowed_pairs(pooled_training_annotations):
     pairs = set()
     for item in pooled_line_items(pooled_training_annotations):
         pairs.update((box["label"], box["label"]) for box in item)
-        for i in range(len(item)):
-            for j in range(i + 1, len(item)):
-                pairs.add((item[i]["label"], item[j]["label"]))
+        heads = field_heads(item)  # between fields: in the order of the fields' first units
+        for i in range(len(heads)):
+            for j in range(i + 1, len(heads)):
+                pairs.add((item[heads[i]]["label"], item[heads[j]]["label"]))
     return pairs
 
 def background_offset_distributions(pooled_training_annotations, min_std=0.005, prior_weight=2, fallback_std=0.5,
@@ -330,6 +359,8 @@ def background_offset_distributions(pooled_training_annotations, min_std=0.005, 
     Samples: for each training page, each ordered pair of different line items (item_i, item_j), and each box a in
     item_i and box b in item_j with (a.label, b.label) allowed, the offset b - a. Both orders of the two items are
     used, because line items have no canonical order relative to each other. Background OCR tokens are not used.
+    As in the same-item samples, a and b must be the heads of their fields (field_heads()) when their labels differ;
+    for a self-connection pair (same label) any two boxes of the field are used.
 
     line_item_weights: weight every sample of a page with m line items by 1 / (m - 1). Each label pair gets about
     m (m - 1) offsets from the page, but every box is reused in about m - 1 of them (once per other line item), so
@@ -371,15 +402,21 @@ def background_offset_distributions(pooled_training_annotations, min_std=0.005, 
         m = len(ann["line_items"])
         if m < 2:
             continue  # no pairs of different line items on this page
-        boxes = [(box, i) for i, item in enumerate(ann["line_items"]) for box in item]
-        boxes = [(box, i) for box, i in boxes if box["label"] in label_index]  # labels in no allowed pair never match
+        boxes = [(box, i, k in heads) for i, item in enumerate(ann["line_items"])
+                 for heads in [set(field_heads(item))] for k, box in enumerate(item)]
+        boxes = [entry for entry in boxes if entry[0]["label"] in label_index]  # labels in no allowed pair never match
         if len(boxes) < 2:
             continue
-        label = np.array([label_index[box["label"]] for box, _ in boxes])
-        item = np.array([i for _, i in boxes])
-        x = np.array([box["x"] for box, _ in boxes], dtype=float)
-        y = np.array([box["y"] for box, _ in boxes], dtype=float)
-        a, b = np.nonzero((item[:, None] != item[None, :]) & (pair_index[label[:, None], label[None, :]] >= 0))
+        label = np.array([label_index[box["label"]] for box, _, _ in boxes])
+        item = np.array([i for _, i, _ in boxes])
+        head = np.array([is_head for _, _, is_head in boxes])
+        x = np.array([box["x"] for box, _, _ in boxes], dtype=float)
+        y = np.array([box["y"] for box, _, _ in boxes], dtype=float)
+        # as the same-item samples: any two units of one field (self-connection pairs), but between different fields
+        # only the heads of the fields (see field_heads(), pairwise_offset_distributions())
+        same_label = label[:, None] == label[None, :]
+        a, b = np.nonzero((item[:, None] != item[None, :]) & (pair_index[label[:, None], label[None, :]] >= 0)
+                          & (same_label | (head[:, None] & head[None, :])))
         order = np.lexsort((b, a, item[b], item[a]))  # item of a, item of b, a, b (boxes are in item order)
         a, b = a[order], b[order]
         pair_ids = pair_index[label[a], label[b]]

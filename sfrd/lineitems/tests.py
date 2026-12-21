@@ -23,7 +23,8 @@ from collections import Counter
 import numpy as np
 
 from sfrd.annotations_vrdu import find_line_item_documents, add_images
-from sfrd.lineitems import unary_potential, pairwise_potential, allowed_pairs, min_line_item_fields, BACKGROUND_LABEL
+from sfrd.lineitems import (unary_potential, pairwise_potential, allowed_pairs, min_line_item_fields, BACKGROUND_LABEL,
+                            field_heads)
 from sfrd.lineitems.optimization import fit_model
 from sfrd.lineitems.preprocessing import glue_test_annotation, glue_training_page
 from sfrd.lineitems.postprocessing import drop_small_line_items
@@ -159,13 +160,17 @@ def evaluate(test_page, train_pages, unary=unary_potential, pairwise=pairwise_po
 
     # pairwise: for each true pair (p with label a, q with label b) inside a test line item, is the best scoring
     # partner of p (pairwise + unary of the partner) a unit with label b in the same line item
-    # (pairs that are not allowed count as misses)
+    # (pairs that are not allowed count as misses). Pairs as the potential models them: any two units of one field,
+    # and between fields only the heads (the first unit of each field in unit order, see field_heads())
     pair_total = pair_correct = 0
     for item in true_items:
+        heads = {item[k] for k in field_heads([{"label": true_labels[p]} for p in item])}
         for i in range(len(item)):
             for j in range(i + 1, len(item)):
                 p, q = item[i], item[j]
                 a, b = true_labels[p], true_labels[q]
+                if a != b and not (p in heads and q in heads):
+                    continue
                 pair_total += 1
                 if (a, b) not in P:
                     continue
@@ -180,11 +185,12 @@ def evaluate(test_page, train_pages, unary=unary_potential, pairwise=pairwise_po
     fit_field_correct = sum(fitted[p] == true_labels[p] for p in fields)
     fit_background_correct = sum(fitted[p] == BACKGROUND_LABEL for p in background)
     fitted_item = {p: k for k, item in enumerate(fitted_items) for p in item}
-    fit_pair_correct = 0
+    fit_pair_correct = fit_pair_total = 0  # every pair of units of a true line item, whatever the chain topology
     for item in true_items:
         for i in range(len(item)):
             for j in range(i + 1, len(item)):
                 p, q = item[i], item[j]
+                fit_pair_total += 1
                 fit_pair_correct += (fitted[p] == true_labels[p] and fitted[q] == true_labels[q]
                                      and p in fitted_item and fitted_item[p] == fitted_item.get(q))
 
@@ -195,7 +201,7 @@ def evaluate(test_page, train_pages, unary=unary_potential, pairwise=pairwise_po
 
     return np.array([field_correct, len(fields), background_correct, len(background), pair_correct, pair_total,
                      fit_field_correct, len(fields), fit_background_correct, len(background), fit_pair_correct,
-                     pair_total, items_correct, len(fitted_texts), len(true_texts)])
+                     fit_pair_total, items_correct, len(fitted_texts), len(true_texts)])
 
 
 def line_item_f1(scores):
