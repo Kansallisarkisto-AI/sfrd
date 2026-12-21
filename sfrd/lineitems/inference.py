@@ -44,7 +44,7 @@ class PreparedTraining:
     training pages, added to the blank form (training_blank_form(extra_images=...)), e.g. aligned test pages when
     there is a single training page.
     unary_kwargs go to fit_unary() (both levels), e.g. content_level="line" | "unit", the level of analysis of the
-    content feature (potentials.content_boxes(); the units need "line" for line level).
+    content feature (potentials.content_boxes(); line level needs "line_boxes" on the pages and "line" on the units).
     single_item_labels: labels with at most one line item per page (fit_model(single_item_labels=...)), e.g. the
     standard field line item of the VRDU standarditem mode. None: no limit.
     content_regressions: {"token": ContentRegression, "unit": ContentRegression} logistic regressions of the content

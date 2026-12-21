@@ -128,7 +128,8 @@ def evaluate(test_page, train_pages, unary=unary_potential, pairwise=pairwise_po
     # inference input: OCR units and image only, annotations discarded
     test_annotation = {"image": test_page["image"],
                        "boxes": [{key: box[key] for key in ("x", "y", "w", "h", "text", "segments", "glued", "line")
-                                  if key in box} for box in test_page["boxes"]]}
+                                  if key in box} for box in test_page["boxes"]],
+                       **({"line_boxes": test_page["line_boxes"]} if "line_boxes" in test_page else {})}
     if glue:
         token_index = {id(box): p for p, box in enumerate(test_annotation["boxes"])}
         test_annotation = glue_test_annotation(test_annotation, train_pages, min_prob=glue_min_prob,

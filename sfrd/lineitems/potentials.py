@@ -6,6 +6,8 @@
 #    "boxes": [{"label": str, "x": float, "y": float, "w": float, "h": float}, ...],
 #    "line_items": [[box, box, ...], ...]}
 # "boxes" holds every OCR unit on the page, units belonging to no field are labeled BACKGROUND_LABEL.
+# Optional "line_boxes": [{"x", "y", "w", "h"}, ...] bounding boxes of the OCR text lines, indexed by box["line"], for
+# measuring the content feature per line (see content_boxes()). Without them each unit is measured on its own box.
 # x, y is the top left corner and all coordinates are relative to page size (0..1).
 # Boxes inside a line item are in canonical field order (and in reading order inside a field).
 # A test annotation is only the OCR output: "image" and unlabeled "boxes".
@@ -764,7 +766,7 @@ def ink_prior_area(pooled_training_annotations, percentile=INK_PRIOR_PERCENTILE,
     page area) of its training analysis boxes (the lines or the units, see content_boxes()), 0 if it has none
     """
     areas = [float(box["w"]) * float(box["h"]) for ann in pooled_training_annotations
-             for box in content_boxes(ann["boxes"], level)[0]]
+             for box in content_boxes(ann, level)[0]]
     return float(np.percentile(areas, percentile)) if areas else 0.0
 
 
@@ -964,10 +966,10 @@ def landmark_scale(pooled_training_annotations, level=DEFAULT_CONTENT_LEVEL):
 CONTENT_FEATURE_NAMES = ["density", "new_ink", "density_x_new_ink"]
 
 # level of analysis of the content feature (see content_boxes()): "line" computes the landmark density and the new ink
-# of every OCR text line (the union box of the units with the same box["line"]) and gives the result to each unit on
-# the line, "unit" computes them on each unit's own box. Small units (a lone "/", a short word) have few pixels and
-# landmarks, so their inputs are unstable; a line is large enough to tell print from writing. Units without a line
-# ("line" missing, None or negative) are a line of their own.
+# of every OCR text line (its bounding box as the OCR gives it, annotation["line_boxes"][box["line"]]) and gives the
+# result to each unit on the line, "unit" computes them on each unit's own box. Small units (a lone "/", a short word)
+# have few pixels and landmarks, so their inputs are unstable; a line is large enough to tell print from writing.
+# Units without a line box are analysed on their own box.
 CONTENT_LEVELS = ("line", "unit")
 DEFAULT_CONTENT_LEVEL = "line"
 
@@ -977,39 +979,37 @@ def _check_content_level(level):
         raise ValueError(f"unknown content level {level!r}, use one of {CONTENT_LEVELS}")
 
 
-def content_boxes(boxes, level=DEFAULT_CONTENT_LEVEL):
+def content_boxes(annotation, level=DEFAULT_CONTENT_LEVEL):
     """
-    The boxes on which the content feature is analysed, and the analysis box of every box:
+    The boxes on which the content feature of an annotation is analysed, and the analysis box of every box:
     (analysis boxes as {"x", "y", "w", "h"} dicts, (n_boxes,) int index of each box's analysis box).
-    level "unit": the boxes themselves. level "line": one box per OCR text line, the union of the boxes with the same
-    box["line"] (boxes without a line, i.e. "line" missing, None or negative, are a line of their own), in order of
-    first appearance.
+    level "unit": the boxes themselves. level "line": the bounding box of the OCR text line of each box as the OCR
+    gives it, annotation["line_boxes"][box["line"]], once per line (in order of first appearance). A box without a
+    line box (no "line_boxes" in the annotation, or "line" missing, None, negative or out of range) is analysed on its
+    own box.
     """
     _check_content_level(level)
-    if level == "unit":
+    boxes = annotation["boxes"]
+    line_boxes = annotation.get("line_boxes") if level == "line" else None
+    if not line_boxes:
         return list(boxes), np.arange(len(boxes))
-    groups, index, of_box = [], {}, np.zeros(len(boxes), dtype=np.int64)
+    analysis, index, of_box = [], {}, np.zeros(len(boxes), dtype=np.int64)
     for i, box in enumerate(boxes):
         line = box.get("line")
-        key = ("line", line) if line is not None and line >= 0 else ("box", i)
+        if line is not None and 0 <= line < len(line_boxes):
+            key, target = ("line", line), line_boxes[line]
+        else:
+            key, target = ("box", i), box
         if key not in index:
-            index[key] = len(groups)
-            groups.append([])
-        groups[index[key]].append(box)
+            index[key] = len(analysis)
+            analysis.append(target)
         of_box[i] = index[key]
-    union = []
-    for group in groups:
-        x0 = min(b["x"] for b in group)
-        y0 = min(b["y"] for b in group)
-        x1 = max(b["x"] + b["w"] for b in group)
-        y1 = max(b["y"] + b["h"] for b in group)
-        union.append({"x": x0, "y": y0, "w": x1 - x0, "h": y1 - y0})
-    return union, of_box
+    return analysis, of_box
 
 
 def _content_annotation(annotation, level):
     """The annotation with its analysis boxes (content_boxes()) as "boxes", and the analysis box of every box"""
-    boxes, of_box = content_boxes(annotation["boxes"], level)
+    boxes, of_box = content_boxes(annotation, level)
     return {**annotation, "boxes": boxes}, of_box
 
 
@@ -1176,7 +1176,8 @@ def unary_potential(test_annotation, pooled_training_annotations, k=3, weights=N
                         pages. The inputs are computed in the frame of these pages either way.
     content_level: level of analysis of the content feature (see content_boxes()): "line" (default) measures the
                    landmark density and new ink on each OCR text line and gives the probability of the line to every
-                   unit on it (units need box["line"], else each is a line of its own); "unit" on each unit's box.
+                   unit on it (the annotations need "line_boxes" and the units "line", else a unit is analysed on its
+                   own box); "unit" on each unit's box.
     k-NN distance: the manhattan distance of the weighted features plus weights["ink"] times the ink crossing cost of
     the manhattan path between the box centroids over the blank form (InkCrossing(blank, ink_thickness)), if weights["ink"] > 0 and there is a blank form.
     label_balance: optional inverse class size weighting of the neighbour votes (see class_balance_weights()).

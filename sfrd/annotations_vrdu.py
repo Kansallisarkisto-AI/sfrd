@@ -13,7 +13,9 @@
 # Tokens of unrepeated fields (e.g. advertiser) are background, since they are not line item fields.
 # "glued" is True for a unit with no whitespace before the next unit of the same OCR line (see
 # sfrd.lineitems.preprocessing for gluing sub-tokens into words). "line" is the index of the unit's OCR text line on
-# the page (-1 for none), used to measure the content feature of the unary potential per line.
+# the page (-1 for none), used to measure the content feature of the unary potential per line; the page's
+# "line_boxes" are the bounding boxes of its OCR text lines as the OCR gives them ({"x", "y", "w", "h"}, relative),
+# indexed by "line".
 # "line_item_texts" is the ground truth for scoring: the annotated text of every field of every line item with
 # fields on the page (stripped of surrounding whitespace), as given in the VRDU annotations.
 #
@@ -51,18 +53,35 @@ def line_item_fields(dataset_dir):
     return line_item_fields_from_meta(meta)
 
 
+def _sorted_ocr_lines(ocr_page):
+    """OCR text lines of a page with segments, sorted by their first character: [(start, end, line), ...]"""
+    return sorted(((line["segments"][0][0], line["segments"][-1][1], line) for line in ocr_page.get("lines", [])
+                   if line.get("segments")), key=lambda entry: (entry[0], entry[1]))
+
+
+def ocr_line_boxes(ocr_page):
+    """
+    Bounding boxes {"x", "y", "w", "h"} (relative) of the OCR text lines of a page, as given by the OCR, in the order of
+    the "line" indices of ocr_boxes() (line_boxes[box["line"]] is the line of a box)
+    """
+    out = []
+    for _, _, line in _sorted_ocr_lines(ocr_page):
+        _, x1, y1, x2, y2 = line["bbox"]
+        out.append({"x": x1, "y": y1, "w": x2 - x1, "h": y2 - y1})
+    return out
+
+
 def ocr_boxes(ocr_page, unit="tokens"):
     """
     Unlabeled boxes of the OCR units (tokens | lines | paragraphs | blocks) of one VRDU OCR page, no annotations used.
     Each box has "glued": True if its text has no trailing whitespace and the next unit is on the same OCR line, and
-    "line": the index of its OCR text line on the page (-1 if it starts in no line), e.g. for measuring the content
-    feature of the unary potential per line (sfrd.lineitems.potentials.content_boxes()).
+    "line": the index of its OCR text line on the page (-1 if it starts in no line), an index into ocr_line_boxes(),
+    e.g. for measuring the content feature of the unary potential per line (sfrd.lineitems.potentials.content_boxes()).
     """
     line_starts, line_ends = [], []
-    for line in sorted((line["segments"][0][0], line["segments"][-1][1]) for line in ocr_page.get("lines", [])
-                       if line.get("segments")):
-        line_starts.append(line[0])
-        line_ends.append(line[1])
+    for start, end, _ in _sorted_ocr_lines(ocr_page):
+        line_starts.append(start)
+        line_ends.append(end)
 
     def line_of(start):
         k = bisect.bisect_right(line_starts, start) - 1
@@ -86,7 +105,7 @@ def ocr_boxes(ocr_page, unit="tokens"):
 def record_to_pages(record, field_order, unit="tokens", keep_pages_without_line_items=False, standard_fields=()):
     """
     Label the OCR units of one VRDU record with its line item annotations, without images.
-    Returns {page_idx: {"filename", "page", "boxes", "line_items"}} for pages with at least one line item
+    Returns {page_idx: {"filename", "page", "boxes", "line_items", "line_boxes"}} for pages with at least one line item
     (with keep_pages_without_line_items for every page, pages without line items then have "line_items": []).
     Fields that are not in field_order are treated as background.
     standard_fields: names of unrepeated fields (e.g. advertiser) whose OCR units are labeled with the field name
@@ -140,6 +159,7 @@ def record_to_pages(record, field_order, unit="tokens", keep_pages_without_line_
                           for _, item in sorted(items.items())]
             pages[ocr_page["page_id"]] = {"filename": record["filename"], "page": ocr_page["page_id"],
                                           "boxes": boxes, "line_items": line_items,
+                                          "line_boxes": ocr_line_boxes(ocr_page),
                                           "line_item_texts": texts.get(ocr_page["page_id"], [])}
 
     return pages

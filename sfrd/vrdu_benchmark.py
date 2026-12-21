@@ -129,7 +129,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from .annotations_vrdu import line_item_fields_from_meta, ocr_boxes, record_to_pages
+from .annotations_vrdu import line_item_fields_from_meta, ocr_boxes, ocr_line_boxes, record_to_pages
 from .lineitems.inference import PreparedTraining, label_page_prepared, prepared_content_training_data
 from .lineitems.optimization import (chain_penalties, fields_after, fields_before, fit_model,
                                      skip_penalty_per_field, skipped_fields)
@@ -724,9 +724,13 @@ class Annotator:
                 frame = RootFrame(aligned[key]["result"])
                 image = self.image(key)
                 # units and standard field boxes through the frame mapping in one call
+                line_boxes = page.get("line_boxes", [])
                 xywh = frame.boxes_to_root([[b["x"], b["y"], b["w"], b["h"]] for b in page["boxes"]]
-                                           + [b for _, b in standard], image.shape, root_image.shape)
+                                           + [b for _, b in standard]
+                                           + [[b["x"], b["y"], b["w"], b["h"]] for b in line_boxes],
+                                           image.shape, root_image.shape)
                 n = len(page["boxes"])
+                n_standard = len(standard)
                 moved = {}
                 boxes = []
                 for box, (x, y, w, h) in zip(page["boxes"], xywh[:n]):
@@ -734,8 +738,10 @@ class Annotator:
                     moved[id(box)] = copy
                     boxes.append(copy)
                 page = {**page, "boxes": boxes,
-                        "line_items": [[moved[id(b)] for b in item] for item in page["line_items"]]}
-                standard = [(name, tuple(b)) for (name, _), b in zip(standard, xywh[n:])]
+                        "line_items": [[moved[id(b)] for b in item] for item in page["line_items"]],
+                        "line_boxes": [{"x": x, "y": y, "w": w, "h": h}
+                                       for x, y, w, h in xywh[n + n_standard:]]}
+                standard = [(name, tuple(b)) for (name, _), b in zip(standard, xywh[n:n + n_standard])]
                 image = frame.warp_image(image, root_image.shape)
             pages.append({**page, "image": image, "standard_boxes": standard, "key": key,
                           **self._landmarks_of(root)})
@@ -809,11 +815,16 @@ class Annotator:
         boxes = ocr_boxes(ocr_page, self.unit)
         # OCR text lines, each with the indices of its units (unit start inside the line span)
         ocr_lines = [line for line in ocr_page.get("lines", []) if line.get("segments") and line["text"].strip()]
-        # units and lines through the frame mapping in one call
+        # bounding boxes of all OCR text lines, indexed by the units' "line" (content feature per line)
+        line_boxes = ocr_line_boxes(ocr_page)
+        # units, lines and line boxes through the frame mapping in one call
+        n_units, n_lines = len(boxes), len(ocr_lines)
         xywh = frame.boxes_to_root([[b["x"], b["y"], b["w"], b["h"]] for b in boxes]
                                    + [[l["bbox"][1], l["bbox"][2], l["bbox"][3] - l["bbox"][1],
-                                       l["bbox"][4] - l["bbox"][2]] for l in ocr_lines], image.shape, root_shape)
-        unit_xywh, line_xywh = xywh[:len(boxes)], xywh[len(boxes):]
+                                       l["bbox"][4] - l["bbox"][2]] for l in ocr_lines]
+                                   + [[b["x"], b["y"], b["w"], b["h"]] for b in line_boxes], image.shape, root_shape)
+        unit_xywh, line_xywh = xywh[:n_units], xywh[n_units:n_units + n_lines]
+        line_boxes = [{"x": x, "y": y, "w": w, "h": h} for x, y, w, h in xywh[n_units + n_lines:]]
         units = []
         for box, (x, y, w, h) in zip(boxes, unit_xywh):
             units.append({"x": x, "y": y, "w": w, "h": h, "text": box["text"], "segments": box["segments"],
@@ -834,7 +845,7 @@ class Annotator:
                 if pos >= 0 and start < ends[order[pos]]:
                     members[order[pos]].append(i)
         lines = [{"x": x, "y": y, "w": w, "h": h, "units": m} for (x, y, w, h), m in zip(line_xywh, members) if m]
-        return {"image": frame.warp_image(image, root_shape), "boxes": units, "lines": lines,
+        return {"image": frame.warp_image(image, root_shape), "boxes": units, "lines": lines, "line_boxes": line_boxes,
                 **self._landmarks_of(alignment["root"])}
 
 
