@@ -93,14 +93,39 @@ INK_PRIOR_PERCENTILE = 25
 # max number of (box, candidate point) pairs held in memory at once by count_points_in_boxes()
 _MAX_CANDIDATES = 1 << 22
 
-# prior std of line item offsets [dx, dy] relative to page size, used when a pair has few samples.
+# Priors of the same-item offsets (pairwise_offset_distributions()), in two separate sets:
+#   between-fields pairs (label_a != label_b): PRIOR_OFFSET_STD, BETWEEN_FIELDS_PRIOR_OFFSET_MEAN,
+#       BETWEEN_FIELDS_MEAN_PRIOR_WEIGHT. Only made for pairs seen in a training line item.
+#   self-connection pairs (label_a == label_b, the units of one field, e.g. the words of a name):
+#       SELF_PRIOR_OFFSET_STD, SELF_PRIOR_OFFSET_MEAN, SELF_MEAN_PRIOR_WEIGHT. Made for EVERY line item label, also
+#       when no training line item has more than one unit of the field (then there is no sample at all and the
+#       distribution is the prior predictive), so that a field seen with one unit in training can still be several
+#       units on a test page.
+
+# prior std of between-fields line item offsets [dx, dy] relative to page size, used when a pair has few samples.
 # x: median spread of pairs with >= 5 samples in VRDU ad-buy forms (~0.015). y: spreads inside a row are tiny,
 # so the prior is the min_std floor, leaving room for residual misalignment
 PRIOR_OFFSET_STD = (0.015, 0.005)
 
-# prior pseudo-count of the mean of in-line-item offsets. The normal-inverse-gamma prior needs one, but the mean
-# should be the sample mean (there is no sensible prior location for it), so it is negligible
+# prior location and pseudo-count of the mean of between-fields offsets. The normal-inverse-gamma prior needs one,
+# but the mean should be the sample mean (there is no sensible prior location for it), so it is negligible
 FLAT_MEAN_PRIOR_WEIGHT = 1e-9
+BETWEEN_FIELDS_PRIOR_OFFSET_MEAN = (0.0, 0.0)
+BETWEEN_FIELDS_MEAN_PRIOR_WEIGHT = FLAT_MEAN_PRIOR_WEIGHT
+
+# prior of self-connection offsets [dx, dy]: the offset b - a of the top left corners of two units of one field,
+# b after a in OCR order (all pairs i < j, as the samples of pairwise_offset_distributions()), relative to page size.
+# Estimated on the registration-form (FARA) validation documents (597 documents, 1133 pages, the standard field line
+# items of the standarditem mode, glued units): every field weighted equally, the mean of the per-field means is
+# (0.074, 0.003) and the median of the per-field stds is (0.100, 0.0075) (the next words of a field are to the right
+# on the same line, and wrapped lines make dx spread widely). Pooled over all samples: mean (0.103, 0.005),
+# std (0.216, 0.0085), dominated by long, wrapped foreign principal names.
+SELF_PRIOR_OFFSET_MEAN = (0.075, 0.003)
+SELF_PRIOR_OFFSET_STD = (0.10, 0.0075)
+# pseudo-count of the self-connection prior mean: the prior location counts as this many samples (posterior mean
+# (w * SELF_PRIOR_OFFSET_MEAN + n * sample mean) / (w + n)), and with no samples the prior predictive variance is
+# SELF_PRIOR_OFFSET_STD^2 * (1 + 1 / w)
+SELF_MEAN_PRIOR_WEIGHT = 1.0
 
 
 def pooled_line_items(pooled_training_annotations):
@@ -204,7 +229,23 @@ def _normal_predictive(d, w, prior):
     return normal_predictive(distribution=posterior)
 
 
-def pairwise_offset_distributions(pooled_line_items, min_std=0.005, prior_std=PRIOR_OFFSET_STD, prior_weight=2):
+def _offset_prior(mean, mean_weight, std, min_std, prior_weight):
+    """
+    NormalInverseGamma prior of the [dx, dy] offsets: location mean worth mean_weight pseudo-samples, variance
+    max(std, min_std)^2 worth prior_weight pseudo-samples
+    """
+    if mean_weight <= 0:
+        raise ValueError(f"mean prior weight must be > 0 for a proper normal-inverse-gamma prior, got {mean_weight}")
+    var = np.maximum(np.asarray(std, dtype=float), min_std) ** 2
+    return NormalInverseGamma(mu=np.broadcast_to(np.asarray(mean, dtype=float), 2).copy(), nu=mean_weight,
+                              alpha=prior_weight / 2, beta=prior_weight * var / 2)
+
+
+def pairwise_offset_distributions(pooled_line_items, min_std=0.005, prior_std=PRIOR_OFFSET_STD, prior_weight=2,
+                                  prior_mean=BETWEEN_FIELDS_PRIOR_OFFSET_MEAN,
+                                  mean_prior_weight=BETWEEN_FIELDS_MEAN_PRIOR_WEIGHT,
+                                  self_prior_mean=SELF_PRIOR_OFFSET_MEAN, self_prior_std=SELF_PRIOR_OFFSET_STD,
+                                  self_mean_prior_weight=SELF_MEAN_PRIOR_WEIGHT):
     """
     Learn the distribution of x and y offset between transitions inside line items, two independent univariate
     distributions (diagonal variance)
@@ -212,35 +253,49 @@ def pairwise_offset_distributions(pooled_line_items, min_std=0.005, prior_std=PR
     pooled_line_items: list of line items, each a list of dicts with "label", "x" and "y" (relative position inside page)
 
     Returns: {(label_a, label_b): StudentT} (conjugate-models posterior predictive) with mu, sigma arrays [dx, dy] of
-    the offset b - a and scalar degrees of freedom nu, for all possible pairs inside line items, including pairs of
-    units with the same label (e.g. words of one field). .dist is a scipy t, .dist.logpdf(d) gives the log density
-    of each axis for d of shape (..., 2).
+    the offset b - a and scalar degrees of freedom nu, for all possible pairs inside line items, and a self-connection
+    pair (label, label) (units of one field, e.g. words of a name) for EVERY label of a line item, also one that is
+    never more than one unit in the training line items (its distribution is then the prior predictive of the
+    self-connection prior). .dist is a scipy t, .dist.logpdf(d) gives the log density of each axis for d of
+    shape (..., 2).
     (uses canonical order inside line item so pairs are only made in the forward direction, with two for loops, for i in range (0,n): for j in range(i+1,n))
     Each axis is the posterior predictive of a normal likelihood with a normal-inverse-gamma prior (conjugate-models
-    normal() and normal_predictive()): the variance prior is max(prior_std, min_std) worth prior_weight
-    pseudo-samples, the mean has a negligible prior (FLAT_MEAN_PRIOR_WEIGHT), so the location is the sample mean.
-    With n samples of the pair (unweighted):
-        sigma^2 = (n + 1) / n * (n * fitted_std^2 + prior_weight * prior_std^2) / (n + prior_weight),  nu = n + prior_weight
-    (fitted_std^2 is the ddof=0 variance), so a pair seen once gets a wide, heavy tailed distribution near the prior
-    and many samples approach a normal distribution. sigma is not floored. prior_weight must be > 0.
+    normal() and normal_predictive()). Two separate priors:
+      between-fields pairs (label_a != label_b): the variance prior is max(prior_std, min_std) worth prior_weight
+        pseudo-samples, the mean prior is prior_mean worth mean_prior_weight pseudo-samples (by default negligible,
+        BETWEEN_FIELDS_MEAN_PRIOR_WEIGHT, so the location is the sample mean). With n samples of the pair
+        (unweighted) and a negligible mean prior:
+            sigma^2 = (n + 1) / n * (n * fitted_std^2 + prior_weight * prior_std^2) / (n + prior_weight),
+            nu = n + prior_weight
+        (fitted_std^2 is the ddof=0 variance), so a pair seen once gets a wide, heavy tailed distribution near the
+        prior and many samples approach a normal distribution.
+      self-connection pairs (label_a == label_b): the variance prior is max(self_prior_std, min_std) worth
+        prior_weight pseudo-samples, the mean prior is self_prior_mean worth self_mean_prior_weight pseudo-samples
+        (see SELF_PRIOR_OFFSET_MEAN). The prior is always there: with no samples (the field is a single unit in every
+        training line item, so there is no sample mean) the distribution is the prior predictive, location
+        self_prior_mean, sigma^2 = self_prior_std^2 * (1 + 1 / self_mean_prior_weight), nu = prior_weight; with
+        samples, the posterior mean is pulled towards self_prior_mean by self_mean_prior_weight pseudo-samples.
+    sigma is not floored. prior_weight, mean_prior_weight and self_mean_prior_weight must be > 0.
     """
     if prior_weight <= 0:
         raise ValueError(f"prior_weight must be > 0 for a proper normal-inverse-gamma prior, got {prior_weight}")
-    prior_var = np.maximum(np.asarray(prior_std, dtype=float), min_std) ** 2
-    prior = NormalInverseGamma(mu=np.zeros(2), nu=FLAT_MEAN_PRIOR_WEIGHT, alpha=prior_weight / 2,
-                               beta=prior_weight * prior_var / 2)
+    between_prior = _offset_prior(prior_mean, mean_prior_weight, prior_std, min_std, prior_weight)
+    self_prior = _offset_prior(self_prior_mean, self_mean_prior_weight, self_prior_std, min_std, prior_weight)
 
     offsets = {}
     for item in pooled_line_items:
+        for box in item:  # a self-connection pair for every line item label, with or without samples
+            offsets.setdefault((box["label"], box["label"]), [])
         for i in range(len(item)):
             for j in range(i + 1, len(item)):
                 a, b = item[i], item[j]
                 offsets.setdefault((a["label"], b["label"]), []).append((b["x"] - a["x"], b["y"] - a["y"]))
 
     distributions = {}
-    for pair, d in offsets.items():
-        d = np.array(d, dtype=float)
-        distributions[pair] = _normal_predictive(d, np.ones(len(d)), prior)
+    for (label_a, label_b), d in offsets.items():
+        d = np.array(d, dtype=float).reshape(-1, 2)
+        prior = self_prior if label_a == label_b else between_prior
+        distributions[(label_a, label_b)] = _normal_predictive(d, np.ones(len(d)), prior)
 
     return distributions
 
@@ -250,11 +305,15 @@ def allowed_pairs(pooled_training_annotations):
     Allowed pairs are the pairs in the original pool of line items and all pairs that drop any number of nodes. So similar two for loops, for i in range (0,n): for j in range(i+1,n)
 
     Returns: set of (label_a, label_b) where label_a comes before label_b in canonical order (or label_a == label_b).
+    The self-connection pair (label, label) is allowed for every label of a training line item, also when the field
+    is a single unit in every training line item (the units of one field on a test page can then still be linked,
+    with the self-connection prior of pairwise_offset_distributions()).
     BACKGROUND_LABEL is never in a line item, so it is never in an allowed pair.
     With few training line items, pairs of fields that never appear together are not allowed.
     """
     pairs = set()
     for item in pooled_line_items(pooled_training_annotations):
+        pairs.update((box["label"], box["label"]) for box in item)
         for i in range(len(item)):
             for j in range(i + 1, len(item)):
                 pairs.add((item[i]["label"], item[j]["label"]))
@@ -350,7 +409,10 @@ def background_offset_distributions(pooled_training_annotations, min_std=0.005, 
 
 
 def pairwise_potential(test_annotation, pooled_training_annotations, min_std=0.005,
-                       prior_std=PRIOR_OFFSET_STD, prior_weight=2, null_prior_weight=2, df="predictive", line_item_weights=True):
+                       prior_std=PRIOR_OFFSET_STD, prior_weight=2, null_prior_weight=2, df="predictive", line_item_weights=True,
+                       prior_mean=BETWEEN_FIELDS_PRIOR_OFFSET_MEAN, mean_prior_weight=BETWEEN_FIELDS_MEAN_PRIOR_WEIGHT,
+                       self_prior_mean=SELF_PRIOR_OFFSET_MEAN, self_prior_std=SELF_PRIOR_OFFSET_STD,
+                       self_mean_prior_weight=SELF_MEAN_PRIOR_WEIGHT):
     """
     Pairwise potentials between allowed pairs in test_annotation, based on line items in pooled training annotations.
 
@@ -371,6 +433,9 @@ def pairwise_potential(test_annotation, pooled_training_annotations, min_std=0.0
             with nu, which is why Gaussians (nu -> infinity) are unbounded there.
         a number: that common df for every pair (smaller is more robust, larger approaches Gaussians).
     prior_weight, null_prior_weight: pseudo-sample weights of the same-item and null priors, both must be > 0
+    prior_mean, mean_prior_weight: prior location and pseudo-count of the mean of between-fields same-item offsets
+    self_prior_mean, self_prior_std, self_mean_prior_weight: the self-connection (label_a == label_b) same-item prior,
+        always used for the self-connection pair of every line item label (see pairwise_offset_distributions())
     line_item_weights: weight null samples by 1 / (m - 1) for a page with m line items (see
                        background_offset_distributions())
 
@@ -378,11 +443,17 @@ def pairwise_potential(test_annotation, pooled_training_annotations, min_std=0.0
     """
     return fit_pairwise(pooled_training_annotations, min_std=min_std, prior_std=prior_std,
                         prior_weight=prior_weight, null_prior_weight=null_prior_weight, df=df,
-                        line_item_weights=line_item_weights)(test_annotation)
+                        line_item_weights=line_item_weights, prior_mean=prior_mean,
+                        mean_prior_weight=mean_prior_weight, self_prior_mean=self_prior_mean,
+                        self_prior_std=self_prior_std,
+                        self_mean_prior_weight=self_mean_prior_weight)(test_annotation)
 
 
 def fit_pairwise(pooled_training_annotations, min_std=0.005, prior_std=PRIOR_OFFSET_STD, prior_weight=2,
-                 null_prior_weight=2, df="predictive", line_item_weights=True):
+                 null_prior_weight=2, df="predictive", line_item_weights=True,
+                 prior_mean=BETWEEN_FIELDS_PRIOR_OFFSET_MEAN, mean_prior_weight=BETWEEN_FIELDS_MEAN_PRIOR_WEIGHT,
+                 self_prior_mean=SELF_PRIOR_OFFSET_MEAN, self_prior_std=SELF_PRIOR_OFFSET_STD,
+                 self_mean_prior_weight=SELF_MEAN_PRIOR_WEIGHT):
     """
     The training side of pairwise_potential() (same keyword arguments), done once: the allowed pairs and the
     same-item and null offset distributions of every pair. Returns a function test_annotation -> potentials, the same
@@ -390,7 +461,10 @@ def fit_pairwise(pooled_training_annotations, min_std=0.005, prior_std=PRIOR_OFF
     """
     pairs = allowed_pairs(pooled_training_annotations)
     same = pairwise_offset_distributions(pooled_line_items(pooled_training_annotations),
-                                         min_std, prior_std, prior_weight)
+                                         min_std, prior_std, prior_weight, prior_mean=prior_mean,
+                                         mean_prior_weight=mean_prior_weight, self_prior_mean=self_prior_mean,
+                                         self_prior_std=self_prior_std,
+                                         self_mean_prior_weight=self_mean_prior_weight)
     null = background_offset_distributions(pooled_training_annotations, min_std, null_prior_weight, pairs=pairs,
                                            line_item_weights=line_item_weights)
     if isinstance(df, str) and df != "predictive":

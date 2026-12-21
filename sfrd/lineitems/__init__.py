@@ -16,6 +16,11 @@ from .potentials import (
     DEFAULT_KNN_WEIGHTS,
     BACKGROUND_LABEL,
     PRIOR_OFFSET_STD,
+    BETWEEN_FIELDS_PRIOR_OFFSET_MEAN,
+    BETWEEN_FIELDS_MEAN_PRIOR_WEIGHT,
+    SELF_PRIOR_OFFSET_MEAN,
+    SELF_PRIOR_OFFSET_STD,
+    SELF_MEAN_PRIOR_WEIGHT,
 )
 from .preprocessing import (
     merge_boxes,
@@ -53,6 +58,11 @@ __all__ = [
     "DEFAULT_KNN_WEIGHTS",
     "BACKGROUND_LABEL",
     "PRIOR_OFFSET_STD",
+    "BETWEEN_FIELDS_PRIOR_OFFSET_MEAN",
+    "BETWEEN_FIELDS_MEAN_PRIOR_WEIGHT",
+    "SELF_PRIOR_OFFSET_MEAN",
+    "SELF_PRIOR_OFFSET_STD",
+    "SELF_MEAN_PRIOR_WEIGHT",
     "fit_model",
     "skipped_fields",
     "fields_before",
