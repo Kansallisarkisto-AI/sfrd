@@ -131,6 +131,16 @@ SELF_PRIOR_OFFSET_STD = (0.10, 0.0075)
 # SELF_PRIOR_OFFSET_STD^2 * (1 + 1 / w)
 SELF_MEAN_PRIOR_WEIGHT = 1.0
 
+CONTENT_FEATURE_NAMES = ["density", "new_ink", "density_x_new_ink"]
+
+# level of analysis of the content feature (see content_boxes()): "line" computes the landmark density and the new ink
+# of every OCR text line (its bounding box as the OCR gives it, annotation["line_boxes"][box["line"]]) and gives the
+# result to each unit on the line, "unit" computes them on each unit's own box. Small units (a lone "/", a short word)
+# have few pixels and landmarks, so their inputs are unstable; a line is large enough to tell print from writing.
+# Units without a line box are analysed on their own box.
+CONTENT_LEVELS = ("line", "unit")
+DEFAULT_CONTENT_LEVEL = "line"
+
 
 def pooled_line_items(pooled_training_annotations):
     """All line items of all training pages in one list"""
@@ -961,18 +971,6 @@ def landmark_scale(pooled_training_annotations, level=DEFAULT_CONTENT_LEVEL):
     if scale <= 0:
         scale = float(train_density.max()) if len(train_density) else 0.0
     return scale if scale > 0 else 1.0
-
-
-CONTENT_FEATURE_NAMES = ["density", "new_ink", "density_x_new_ink"]
-
-# level of analysis of the content feature (see content_boxes()): "line" computes the landmark density and the new ink
-# of every OCR text line (its bounding box as the OCR gives it, annotation["line_boxes"][box["line"]]) and gives the
-# result to each unit on the line, "unit" computes them on each unit's own box. Small units (a lone "/", a short word)
-# have few pixels and landmarks, so their inputs are unstable; a line is large enough to tell print from writing.
-# Units without a line box are analysed on their own box.
-CONTENT_LEVELS = ("line", "unit")
-DEFAULT_CONTENT_LEVEL = "line"
-
 
 def _check_content_level(level):
     if level not in CONTENT_LEVELS:
