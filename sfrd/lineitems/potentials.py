@@ -52,7 +52,7 @@ BACKGROUND_LABEL = "background"
 # Crossing a ruled line is about 0.003 (its width dilated by BLANK_GROW, at 300 dpi), so the default 100 makes it about
 # 0.3, the width of a cell. Written content that is at the same place on most pages is template ink in the blank form
 # too, so a path through another field's usual place costs about as much as a line. 0 turns it off.
-DEFAULT_KNN_WEIGHTS = {"cx": 1.0, "cy": 1.0, "written_content": 3.0, "ink": 100.0}
+DEFAULT_KNN_WEIGHTS = {"cx": 1.0, "cy": 1.0, "written_content": 1.0, "ink": 100.0}
 
 # ink crossing cost (see InkCrossing): the template ink of the blank form, at its full resolution, is averaged across a
 # band of INK_PATH_THICKNESS (relative to the longer side, at least one pixel; 13 pixels at 300 dpi) around the path,
