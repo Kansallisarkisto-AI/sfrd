@@ -25,14 +25,16 @@ class PreparedTraining:
     with the same training pages (see label_page_prepared()): the glued training pages, the fitted unary potentials
     (on tokens for gluing and on the glued units) and the fitted pairwise potential.
     skip_penalty: fit_model() penalty of a missing line item field. With per_field_skip it is scaled per field by how
-    often the training line items have the field (see potentials.field_skip_penalties(), smoothed with
-    skip_prior_weight), and self.skip_penalty is the resulting {label: penalty} dict; otherwise it is the number as is.
+    likely the training line items make the field (see potentials.field_skip_penalties(): the rule of succession, with
+    skip_prior_weight pseudo-line items with and without the field), and self.skip_penalty is the resulting
+    {label: penalty} dict; otherwise it is the number as is.
     A skip_penalty in the fit_kwargs of label_page_prepared() overrides self.skip_penalty.
     presence_labels: labels of fields that are expected once per page (e.g. the standard field line item of the VRDU
     standarditem mode). They are charged by their presence instead of by the chains (fit_model(presence_penalty=...)):
-    self.presence_penalty = field_presence_penalties() of the glued training pages, from skip_penalty (scaled by the
-    fraction of training pages with the field with per_field_skip, smoothed with skip_prior_weight). None: no presence
-    penalties (every line item field is charged by the chains).
+    self.presence_penalty = field_presence_penalties() of the glued training pages, from skip_penalty (with
+    per_field_skip scaled by the probability that a page has the field, by the rule of succession over the training
+    pages with skip_prior_weight pseudo-pages with and without it). None: no presence penalties (every line item field
+    is charged by the chains).
     presence_penalty: the base penalty of the presence fields (None: skip_penalty). It is weighed against the unary
     evidence: a field is filled with units whose unary loss (log P(background) - log P(field), summed over the units,
     minus the pairwise reward) is below its penalty, so a large one fills fields that are absent from the page.

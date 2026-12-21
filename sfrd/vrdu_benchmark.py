@@ -46,7 +46,8 @@
 #                   Small line item dropping (--keep_small) only applies to the real line items, with their own
 #                   minimum number of fields.
 #                   A missing standard field is charged its presence penalty on every page (the skip penalty scaled
-#                   by the fraction of pooled training pages that have it), whether or not a standard field line item
+#                   by the probability that a page has it, by the rule of succession over the pooled training pages,
+#                   see lineitems.potentials.presence_probability()), whether or not a standard field line item
 #                   is found, and the chain of the standard field line item charges nothing for it
 #                   (fit_model(presence_penalty=...)); --chain_standard_skip restores the chain costs.
 #   5. The predictions are written in the format of the VRDU evaluation toolkit
@@ -1400,15 +1401,17 @@ def main():
                         help="fit_model() penalty of a line item field missing from a line item (standard field line "
                              "items included), scaled per field unless --uniform_skip_penalty")
     parser.add_argument("--uniform_skip_penalty", action="store_true",
-                        help="the same --skip_penalty for every field, instead of scaling it per field by the fraction "
-                             "of training line items that have the field (lineitems.potentials.field_skip_penalties)")
+                        help="the same --skip_penalty for every field, instead of scaling it per field by the "
+                             "probability that a line item has the field, by the rule of succession over the training "
+                             "line items (lineitems.potentials.field_skip_penalties)")
     parser.add_argument("--standard_copy", choices=("unary", "first"), default="unary",
                         help="standarditem mode: which copy of a standard field the toolkit gets first when several "
                              "pages (or line items) have one: the one with the highest mean unary log probability "
                              "(unary) or the one on the earliest page (first, the previous behaviour)")
     parser.add_argument("--skip_prior_weight", type=float, default=1.0,
-                        help="pseudo-line items with the field that smooth the per field skip penalty towards the "
-                             "full --skip_penalty (0 = raw training fractions)")
+                        help="pseudo-count on each side of the rule of succession of the per field skip penalty: "
+                             "this many pseudo-line items with and without the field (1 = Laplace's rule, "
+                             "0 = raw training fractions)")
     parser.add_argument("--ink_weight", type=float, default=DEFAULT_KNN_WEIGHTS["ink"],
                         help="weight of the ink crossing cost of the manhattan path between unit centroids over the "
                              "blank form (the length of the path on template ink such as ruled lines, relative to "

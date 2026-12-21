@@ -184,21 +184,36 @@ def field_frequencies(pooled_training_annotations):
     return {label: (count, of_kind[find(label)]) for label, count in with_label.items()}
 
 
-def field_skip_penalties(pooled_training_annotations, skip_penalty=5.0, prior_weight=1.0):
+def presence_probability(n_with, n_total, prior_weight=1.0):
     """
-    Per field skip penalties for fit_model(skip_penalty=...): skip_penalty times the smoothed fraction of the training
-    line items (of the field's kind, see field_frequencies()) that have the field,
-        penalty = skip_penalty * (n_with + prior_weight) / (n_kind + prior_weight)
-    A field that every training line item has keeps (nearly) the full skip_penalty, so forms with complete line items
-    behave as with a single penalty, while a field that most training line items lack (e.g. an optional signer title,
-    or a standard field that is only on another page) is cheap to leave out, instead of being filled with whatever
-    unit fits best. prior_weight pseudo-line items that have the field pull small samples towards the full penalty
-    (0 = raw fractions).
+    Probability that a field is present, estimated by Laplace's rule of succession from n_with presences in n_total
+    trials (training line items of the field's kind):
+        P(present) = (n_with + prior_weight) / (n_total + 2 * prior_weight)
+    prior_weight = 1 is the classic rule of succession (a uniform Beta(1, 1) prior on the presence probability, i.e.
+    one pseudo-trial with the field and one without); larger values pull small samples towards 1/2, 0 gives the raw
+    fraction. With no trials and prior_weight = 0 the probability is 1 (the field is assumed present).
     """
     if prior_weight < 0:
         raise ValueError(f"prior_weight must be >= 0, got {prior_weight}")
-    return {label: skip_penalty * (n_with + prior_weight) / (n_kind + prior_weight) if n_kind + prior_weight > 0
-            else skip_penalty
+    denominator = n_total + 2 * prior_weight
+    return (n_with + prior_weight) / denominator if denominator > 0 else 1.0
+
+
+def field_skip_penalties(pooled_training_annotations, skip_penalty=5.0, prior_weight=1.0):
+    """
+    Per field skip penalties for fit_model(skip_penalty=...): skip_penalty times the probability that a line item (of
+    the field's kind, see field_frequencies()) has the field, estimated by the rule of succession from the training
+    line items (see presence_probability()),
+        penalty = skip_penalty * (n_with + prior_weight) / (n_kind + 2 * prior_weight)
+    A field that every one of n training line items has keeps nearly the full skip_penalty ((n + 1) / (n + 2) of it,
+    with prior_weight 1), so forms with complete line items behave almost as with a single penalty, while a field
+    that most training line items lack (e.g. an optional signer title, or a standard field that is only on another
+    page) is cheap to leave out, instead of being filled with whatever unit fits best. A field seen in few line items
+    gets a penalty near half of skip_penalty, since a few line items say little about how often it is present.
+    prior_weight is the pseudo-count of the Beta prior on each side (1 = Laplace's rule of succession, 0 = raw
+    fractions).
+    """
+    return {label: skip_penalty * presence_probability(n_with, n_kind, prior_weight)
             for label, (n_with, n_kind) in field_frequencies(pooled_training_annotations).items()}
 
 
@@ -206,10 +221,12 @@ def field_presence_penalties(pooled_training_annotations, labels, skip_penalty=5
     """
     Presence penalties for fit_model(presence_penalty=...): the cost of a field in labels being absent from a test page,
     for fields that are expected once per page (e.g. the standard field line item of the VRDU standarditem mode).
-    With per_field, skip_penalty times the smoothed fraction of the training PAGES that have the field,
-        penalty = skip_penalty * (n_pages_with + prior_weight) / (n_pages + prior_weight)
+    With per_field, skip_penalty times the probability that a page has the field, estimated by the rule of succession
+    from the training PAGES (see presence_probability()),
+        penalty = skip_penalty * (n_pages_with + prior_weight) / (n_pages + 2 * prior_weight)
     so that a field that only some pages of the template have (an optional field, or a field of another page of the
-    document when the component mixes pages) is cheap to leave out. Without per_field, skip_penalty for every field.
+    document when the component mixes pages) is cheap to leave out, and a field seen on few pages gets a penalty near
+    half of skip_penalty. Without per_field, skip_penalty for every field.
     Only labels that some training page has get a penalty (the others cannot be predicted anyway).
     """
     if prior_weight < 0:
@@ -222,7 +239,7 @@ def field_presence_penalties(pooled_training_annotations, labels, skip_penalty=5
     n_pages = len(pooled_training_annotations)
     if not per_field:
         return {label: float(skip_penalty) for label in pages_with}
-    return {label: skip_penalty * (n + prior_weight) / (n_pages + prior_weight) for label, n in pages_with.items()}
+    return {label: skip_penalty * presence_probability(n, n_pages, prior_weight) for label, n in pages_with.items()}
 
 
 def label_list(pooled_training_annotations):
